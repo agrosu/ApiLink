@@ -1,0 +1,5 @@
+org.springframework.boot.autoconfigure.AutoConfigurationImportFilter=\
+org.arrowcast.apilink.config.OAuthAutoConfigurationImportFilter
+
+org.springframework.boot.EnvironmentPostProcessor=\
+org.arrowcast.apilink.config.OAuthReadinessEnvironmentPostProcessor
