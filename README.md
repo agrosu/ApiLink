@@ -206,15 +206,8 @@ docker compose down
 
 ---
 
-## Roadmap
-
-- [x] **v0.1:** Strict `apilink.*` config validation, conditional PostgreSQL OAuth 2.0 token vault (`AES-256-GCM` + PKCE + single-flight refresh), SSRF-hardened Apache HttpClient 5 pools, pure Jackson 3 OpenAPI 3.0/3.1 compiler, stateless MCP adapter, Bucket4j read/write budgets, truncate-before-redact RE2J PII redaction, ECS audit logging, and Docker packaging
-- [ ] **v0.2:** Human-in-the-loop approval gates for mutating actions, distributed rate-limit/lease backing for multi-replica HA, multi-tenant OAuth owners, and dedicated vendor adapters
-
----
-
 ## License
 
-ApiLink Core is licensed under the **[Apache License, Version 2.0](./LICENSE)** (`Apache-2.0`). See [`NOTICE`](./NOTICE) for attribution and trademark details.
+ApiLink Core is licensed under the **[Apache License, Version 2.0](./LICENSE)** (`Apache-2.0`). 
 
-Copyright © 2026 `arrowcast.org`. Future Enterprise modules and commercial extensions are distributed separately under a commercial license.
+Copyright © 2026 
