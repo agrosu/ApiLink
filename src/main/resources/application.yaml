@@ -1,0 +1,94 @@
+server:
+  port: 8080
+  shutdown: graceful
+  forward-headers-strategy: native
+  tomcat:
+    threads:
+      max: 32
+    accept-count: 32
+
+management:
+  server:
+    port: 8081
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState
+
+spring:
+  application:
+    name: api-link
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
+  datasource:
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 3000
+  ai:
+    mcp:
+      server:
+        protocol: STATELESS
+        type: SYNC
+        streamable-http:
+          mcp-endpoint: /mcp
+
+logging:
+  structured:
+    format:
+      console: ecs
+
+apilink:
+  schema-version: 1
+  security:
+    mcp-bearer-tokens:
+      - ${APILINK_MCP_TOKEN:}
+    admin-bearer-tokens:
+      - ${APILINK_ADMIN_TOKEN:}
+    mcp-max-request-bytes: 65536
+    allowed-mcp-origins: []
+  oauth:
+    enabled: false
+    public-base-url: ${APILINK_PUBLIC_BASE_URL:}
+    state-ttl-seconds: 300
+    public-endpoint-requests-per-minute: 30
+    active-key-id: ${APILINK_ACTIVE_KEY_ID:v1}
+    encryption-keys:
+      v1: ${APILINK_ENCRYPTION_KEY_V1:}
+  defaults:
+    max-tools-per-service: 25
+    max-description-chars: 200
+    connect-timeout-ms: 3000
+    read-timeout-ms: 15000
+    max-response-read-bytes: 1048576
+    max-response-return-bytes: 24576
+    rate-limit:
+      per-instance-read-per-minute: 60
+      per-instance-write-per-minute: 5
+      per-instance-write-per-hour: 30
+    pii-redaction:
+      enabled: true
+      mask: "[REDACTED]"
+      field-names:
+        - email
+        - phone
+        - ssn
+        - password
+        - secret
+        - token
+        - authorization
+      built-in-patterns:
+        - email
+        - phone
+        - jwt
+        - bearer
+      custom-re2j-patterns: {}
+    audit:
+      include-payloads: false
+  services: {}

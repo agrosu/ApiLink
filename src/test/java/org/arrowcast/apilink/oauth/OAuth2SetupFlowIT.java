@@ -1,0 +1,346 @@
+package org.arrowcast.apilink.oauth;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+import jakarta.servlet.http.Cookie;
+import org.arrowcast.apilink.ApiLinkApplication;
+import org.arrowcast.apilink.spi.OwnerServiceKey;
+import org.arrowcast.apilink.support.MockUpstreamServer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+@Testcontainers
+@ActiveProfiles("local")
+@AutoConfigureMockMvc
+@SpringBootTest(
+        classes = ApiLinkApplication.class,
+        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {
+                "management.server.port=0",
+                "apilink.oauth.enabled=true",
+                "apilink.oauth.public-base-url=http://127.0.0.1:8080",
+                "apilink.oauth.public-endpoint-requests-per-minute=10",
+                "apilink.oauth.active-key-id=v1",
+                "apilink.oauth.encryption-keys.v1=YXBpbGluay1sb2NhbC1kZXYtYWVzLTI1Ni1rZXktMDE=",
+                "apilink.security.mcp-bearer-tokens[0]=setup-mcp-token-0123456789abcdef0123456789abcdef",
+                "apilink.security.admin-bearer-tokens[0]=setup-admin-token-0123456789abcdef0123456789abcd",
+                "apilink.services.shop.spec-path=classpath:specs/local-mock-commerce-oas30.yaml",
+                "apilink.services.shop.spec-sha256=e1aaf788e85cc2f8d6ff5dc9e4441338c07ff3b7c5ab96a097e40bf397b723f8",
+                "apilink.services.shop.allowed-hosts[0]=127.0.0.1",
+                "apilink.services.shop.auth.type=oauth2-authorization-code",
+                "apilink.services.shop.auth.client-id=setup-shop-client",
+                "apilink.services.shop.auth.client-secret=setup-shop-secret",
+                "apilink.services.shop.auth.client-auth-method=client_secret_basic",
+                "apilink.services.shop.auth.scopes[0]=orders.read",
+                "apilink.services.shop.expose.operation-ids[0]=listOrders",
+                "apilink.services.shop.expose.enabled-write-tools=",
+                "apilink.services.shop2.spec-path=classpath:specs/local-mock-commerce-oas30.yaml",
+                "apilink.services.shop2.spec-sha256=e1aaf788e85cc2f8d6ff5dc9e4441338c07ff3b7c5ab96a097e40bf397b723f8",
+                "apilink.services.shop2.allowed-hosts[0]=127.0.0.1",
+                "apilink.services.shop2.auth.type=oauth2-authorization-code",
+                "apilink.services.shop2.auth.client-id=setup-shop2-client",
+                "apilink.services.shop2.auth.client-secret=setup-shop2-secret",
+                "apilink.services.shop2.auth.client-auth-method=client_secret_post",
+                "apilink.services.shop2.auth.scopes[0]=orders.read",
+                "apilink.services.shop2.expose.operation-ids[0]=listOrders"
+        }
+)
+class OAuth2SetupFlowIT {
+
+    private static final String MCP_TOKEN = "setup-mcp-token-0123456789abcdef0123456789abcdef";
+    private static final String ADMIN_TOKEN = "setup-admin-token-0123456789abcdef0123456789abcd";
+
+    @Container
+    @ServiceConnection
+    static final PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:16-alpine");
+
+    private static MockUpstreamServer mockUpstream;
+
+    @BeforeAll
+    static void startMockUpstream() throws Exception {
+        mockUpstream = MockUpstreamServer.start();
+    }
+
+    @AfterAll
+    static void stopMockUpstream() {
+        if (mockUpstream != null) {
+            mockUpstream.close();
+        }
+    }
+
+    @DynamicPropertySource
+    static void registerUpstreamUrls(DynamicPropertyRegistry registry) {
+        registry.add("apilink.services.shop.base-url", () -> mockUpstream.baseUrl());
+        registry.add("apilink.services.shop.auth.authorize-url", () -> mockUpstream.authorizeUrl());
+        registry.add("apilink.services.shop.auth.token-url", () -> mockUpstream.tokenUrl());
+        registry.add("apilink.services.shop2.base-url", () -> mockUpstream.baseUrl());
+        registry.add("apilink.services.shop2.auth.authorize-url", () -> mockUpstream.authorizeUrl());
+        registry.add("apilink.services.shop2.auth.token-url", () -> mockUpstream.tokenUrl());
+    }
+
+    @Autowired
+    MockMvc mockMvc;
+
+    @Autowired
+    JdbcTokenVault tokenVault;
+
+    @Autowired
+    JdbcClient jdbcClient;
+
+    @Autowired
+    ObjectMapper objectMapper;
+
+    @BeforeEach
+    void resetState() {
+        jdbcClient.sql("DELETE FROM oauth_tokens").update();
+        jdbcClient.sql("DELETE FROM oauth_pending_flows").update();
+        mockUpstream.resetCounters();
+    }
+
+    @Test
+    void completesEndToEndCuj1WithParallelTabCookieIsolationAndQueryScrubbing() throws Exception {
+        // Start two flows in parallel (shop + shop2)
+        String shopLaunchPath = startFlow("shop");
+        String shop2LaunchPath = startFlow("shop2");
+
+        MvcResult shopLaunch = mockMvc.perform(get(shopLaunchPath).with(req -> {
+                    req.setRemoteAddr("10.0.1.1");
+                    return req;
+                }))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"))
+                .andReturn();
+
+        MvcResult shop2Launch = mockMvc.perform(get(shop2LaunchPath).with(req -> {
+                    req.setRemoteAddr("10.0.1.1");
+                    return req;
+                }))
+                .andExpect(status().isFound())
+                .andReturn();
+
+        // Verify per-service cookie Path isolation
+        String shopSetCookie = shopLaunch.getResponse().getHeader(HttpHeaders.SET_COOKIE);
+        String shop2SetCookie = shop2Launch.getResponse().getHeader(HttpHeaders.SET_COOKIE);
+        assertThat(shopSetCookie)
+                .contains("Path=/oauth/shop/callback")
+                .contains("HttpOnly")
+                .contains("SameSite=Lax");
+        assertThat(shop2SetCookie)
+                .contains("Path=/oauth/shop2/callback");
+
+        Map<String, String> shopQuery = parseQuery(URI.create(shopLaunch.getResponse().getHeader(HttpHeaders.LOCATION)));
+        Map<String, String> shop2Query = parseQuery(URI.create(shop2Launch.getResponse().getHeader(HttpHeaders.LOCATION)));
+        assertThat(shopQuery.get("code_challenge_method")).isEqualTo("S256");
+        assertThat(shopQuery.get("code_challenge")).isNotBlank();
+        assertThat(shopQuery.get("state")).isNotBlank();
+
+        Cookie shopCookie = new Cookie(OAuth2SetupController.BINDING_COOKIE_NAME, extractCookieValue(shopSetCookie));
+        Cookie shop2Cookie = new Cookie(OAuth2SetupController.BINDING_COOKIE_NAME, extractCookieValue(shop2SetCookie));
+
+        // Replaying the consumed launch ticket must fail closed with 403
+        mockMvc.perform(get(shopLaunchPath).with(req -> {
+                    req.setRemoteAddr("10.0.1.1");
+                    return req;
+                }))
+                .andExpect(status().isForbidden());
+
+        // Callback with wrong cookie must fail closed with 403 (and must NOT consume valid flow!)
+        mockMvc.perform(get("/oauth/shop/callback")
+                        .param("code", "auth-code-shop")
+                        .param("state", shopQuery.get("state"))
+                        .cookie(shop2Cookie)
+                        .with(req -> {
+                            req.setRemoteAddr("10.0.1.1");
+                            return req;
+                        }))
+                .andExpect(status().isForbidden());
+
+        // Complete both callbacks cleanly with their respective isolated cookies
+        MvcResult shopCallback = mockMvc.perform(get("/oauth/shop/callback")
+                        .queryParam("code", "auth-code-shop")
+                        .queryParam("state", shopQuery.get("state"))
+                        .cookie(shopCookie)
+                        .with(req -> {
+                            req.setRemoteAddr("10.0.1.1");
+                            return req;
+                        }))
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"))
+                .andReturn();
+
+        assertThat(shopCallback.getResponse().getHeader(HttpHeaders.SET_COOKIE)).contains("Max-Age=0");
+        // Verify OAuthQueryScrubbingFilter masked query string without breaking @RequestParam binding
+        assertThat(shopCallback.getRequest().getAttribute(OAuthQueryScrubbingFilter.SANITIZED_URI_ATTRIBUTE))
+                .isEqualTo("/oauth/shop/callback");
+
+        mockMvc.perform(get("/oauth/shop2/callback")
+                        .queryParam("code", "auth-code-shop2")
+                        .queryParam("state", shop2Query.get("state"))
+                        .cookie(shop2Cookie)
+                        .with(req -> {
+                            req.setRemoteAddr("10.0.1.1");
+                            return req;
+                        }))
+                .andExpect(status().isOk());
+
+        assertThat(tokenVault.findToken(OwnerServiceKey.forDefaultOwner("shop")))
+                .isPresent()
+                .get()
+                .extracting(OAuthTokenRecord::status)
+                .isEqualTo(OAuthTokenRecord.Status.ACTIVE);
+        assertThat(tokenVault.findToken(OwnerServiceKey.forDefaultOwner("shop2")))
+                .isPresent()
+                .get()
+                .extracting(OAuthTokenRecord::status)
+                .isEqualTo(OAuthTokenRecord.Status.ACTIVE);
+        assertThat(mockUpstream.tokenExchangeCalls()).isEqualTo(2);
+    }
+
+    @Test
+    void handlesRfc6749ErrorCallbackWithoutLeakingErrorDescription() throws Exception {
+        String launchPath = startFlow("shop");
+        MvcResult launch = mockMvc.perform(get(launchPath).with(req -> {
+                    req.setRemoteAddr("10.0.2.1");
+                    return req;
+                }))
+                .andExpect(status().isFound())
+                .andReturn();
+        Map<String, String> query = parseQuery(URI.create(launch.getResponse().getHeader(HttpHeaders.LOCATION)));
+
+        MvcResult errorRes = mockMvc.perform(get("/oauth/shop/callback")
+                        .queryParam("error", "access_denied")
+                        .queryParam("error_description", "sensitive-idp-secret-detail")
+                        .queryParam("state", query.get("state"))
+                        .with(req -> {
+                            req.setRemoteAddr("10.0.2.1");
+                            return req;
+                        }))
+                .andExpect(status().isBadRequest())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"))
+                .andReturn();
+
+        assertThat(errorRes.getResponse().getContentAsString()).doesNotContain("sensitive-idp-secret-detail");
+        Long remaining = jdbcClient.sql("SELECT COUNT(*) FROM oauth_pending_flows").query(Long.class).single();
+        assertThat(remaining).isZero();
+    }
+
+    @Test
+    void rejectsExpiredLaunchTicketAndEnforcesPerIpRateLimit() throws Exception {
+        String launchPath = startFlow("shop");
+        jdbcClient.sql("UPDATE oauth_pending_flows SET expires_at = now() - interval '10 seconds'").update();
+
+        mockMvc.perform(get(launchPath).with(req -> {
+                    req.setRemoteAddr("10.0.3.1");
+                    return req;
+                }))
+                .andExpect(status().isForbidden());
+
+        // Exhaust 10 req/min quota from a dedicated test IP
+        for (int i = 0; i < 10; i++) {
+            mockMvc.perform(get("/oauth/launch/nonexistent-" + i).with(req -> {
+                        req.setRemoteAddr("10.0.9.99");
+                        return req;
+                    }))
+                    .andExpect(status().isForbidden());
+        }
+        mockMvc.perform(get("/oauth/launch/nonexistent-overflow").with(req -> {
+                    req.setRemoteAddr("10.0.9.99");
+                    return req;
+                }))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().exists(HttpHeaders.RETRY_AFTER));
+    }
+
+    @Test
+    void enforcesRuntimeVsAdminTokenSeparationAndBlocksMainPortActuator() throws Exception {
+        // MCP token rejected on admin endpoint
+        mockMvc.perform(post("/admin/oauth/shop/start")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + MCP_TOKEN))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string(HttpHeaders.WWW_AUTHENTICATE, "Bearer"));
+
+        // Admin token rejected on /mcp endpoint
+        mockMvc.perform(post("/mcp")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN)
+                        .header(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE + ", " + MediaType.TEXT_EVENT_STREAM_VALUE)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/list\",\"params\":{}}"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string(HttpHeaders.WWW_AUTHENTICATE, "Bearer"));
+
+        // /actuator/prometheus on main port 8080 must return 403 Forbidden
+        mockMvc.perform(get("/actuator/prometheus"))
+                .andExpect(status().isForbidden());
+    }
+
+    private String startFlow(String serviceId) throws Exception {
+        MvcResult result = mockMvc.perform(post("/admin/oauth/" + serviceId + "/start")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andReturn();
+        JsonNode json = objectMapper.readTree(result.getResponse().getContentAsString());
+        URI launchUri = URI.create(json.get("launchUrl").asString());
+        return launchUri.getPath();
+    }
+
+    private static Map<String, String> parseQuery(URI uri) {
+        Map<String, String> result = new LinkedHashMap<>();
+        String query = uri.getRawQuery();
+        if (query == null) {
+            return result;
+        }
+        for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0) {
+                result.put(
+                        URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8),
+                        URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8)
+                );
+            }
+        }
+        return result;
+    }
+
+    private static String extractCookieValue(String setCookieHeader) {
+        String prefix = OAuth2SetupController.BINDING_COOKIE_NAME + "=";
+        int start = setCookieHeader.indexOf(prefix);
+        assertThat(start).isGreaterThanOrEqualTo(0);
+        int end = setCookieHeader.indexOf(';', start);
+        return end < 0
+                ? setCookieHeader.substring(start + prefix.length())
+                : setCookieHeader.substring(start + prefix.length(), end);
+    }
+}

@@ -1,0 +1,52 @@
+spring:
+  config:
+    activate:
+      on-profile: "local & !prod"
+  datasource:
+    url: jdbc:postgresql://127.0.0.1:5432/apilink
+    username: ${APILINK_DB_USERNAME:apilink}
+    password: ${APILINK_DB_PASSWORD:apilink}
+
+apilink:
+  security:
+    mcp-bearer-tokens:
+      - ${APILINK_MCP_TOKEN:local-mcp-token-0123456789abcdef0123456789abcdef}
+    admin-bearer-tokens:
+      - ${APILINK_ADMIN_TOKEN:local-admin-token-0123456789abcdef0123456789abcd}
+  oauth:
+    enabled: true
+    public-base-url: http://127.0.0.1:8080
+    active-key-id: v1
+    encryption-keys:
+      # Fixed non-secret 32-byte local dev key ("apilink-local-dev-aes-256-key-01") — local profile only.
+      v1: YXBpbGluay1sb2NhbC1kZXYtYWVzLTI1Ni1rZXktMDE=
+  services:
+    shop:
+      spec-path: classpath:specs/local-mock-commerce-oas30.yaml
+      spec-sha256: "e1aaf788e85cc2f8d6ff5dc9e4441338c07ff3b7c5ab96a097e40bf397b723f8"
+      base-url: http://127.0.0.1:18089
+      allowed-hosts:
+        - 127.0.0.1
+      auth:
+        type: oauth2-authorization-code
+        authorize-url: http://127.0.0.1:18089/oauth/authorize
+        token-url: http://127.0.0.1:18089/oauth/token
+        client-id: local-shop-client
+        client-secret: local-shop-secret
+        client-auth-method: client_secret_basic
+        scopes:
+          - orders.read
+          - notes.write
+        scope-delimiter: " "
+        pkce-enabled: true
+        refresh-skew-seconds: 60
+        extra-authorize-params: {}
+        extra-token-params: {}
+      expose:
+        operation-ids:
+          - listOrders
+          - getOrder
+          - createOrderNote
+        read-overrides: []
+        enabled-write-tools:
+          - shop__createOrderNote

@@ -1,0 +1,219 @@
+openapi: 3.0.3
+info:
+  title: Local Mock Commerce API
+  version: "1.0.0"
+  description: Sample OpenAPI 3.0 specification for ApiLink local verification and integration tests.
+servers:
+  - url: https://api.shop.example.com
+paths:
+  /orders:
+    get:
+      operationId: listOrders
+      summary: List recent customer orders
+      description: Returns a paginated list of customer orders filtered by optional status and limit.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: Filter orders by lifecycle status.
+          schema:
+            type: string
+            enum: [OPEN, PAID, SHIPPED, CANCELLED]
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of orders to return.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: Orders returned successfully.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderListResponse"
+  /orders/{orderId}:
+    get:
+      operationId: getOrder
+      summary: Retrieve a single order by ID
+      description: Fetches detailed order metadata and customer contact summary for a single order.
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          description: Unique order identifier.
+          schema:
+            type: string
+            minLength: 1
+        - name: X-Trace-Hint
+          in: header
+          required: false
+          description: Optional caller trace hint.
+          schema:
+            type: string
+            maxLength: 64
+      responses:
+        "200":
+          description: Order found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+        "404":
+          description: Order not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      operationId: deleteOrder
+      summary: Delete an order permanently
+      description: Destructive endpoint retained in the spec to verify ApiLink hard-bans DELETE operations.
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          description: Unique order identifier.
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "204":
+          description: Order deleted.
+  /orders/{orderId}/notes:
+    post:
+      operationId: createOrderNote
+      summary: Append a note to an order
+      description: Creates an internal or customer-visible note attached to an existing order.
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          description: Unique order identifier.
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OrderNoteRequest"
+      responses:
+        "201":
+          description: Order note created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderNote"
+  /products/{productId}/price:
+    patch:
+      operationId: updatePrice
+      summary: Update a product unit price
+      description: Updates the unit price of a catalog product in minor currency units.
+      parameters:
+        - name: productId
+          in: path
+          required: true
+          description: Unique product identifier.
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PriceUpdateRequest"
+      responses:
+        "200":
+          description: Price updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PriceUpdateResponse"
+components:
+  schemas:
+    Order:
+      type: object
+      required: [id, status, totalCents, currency]
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum: [OPEN, PAID, SHIPPED, CANCELLED]
+        totalCents:
+          type: integer
+        currency:
+          type: string
+        email:
+          type: string
+          format: email
+        phone:
+          type: string
+        notes:
+          type: string
+    OrderListResponse:
+      type: object
+      required: [items, totalCount]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Order"
+        totalCount:
+          type: integer
+    OrderNoteRequest:
+      type: object
+      required: [note]
+      properties:
+        note:
+          type: string
+          minLength: 1
+          maxLength: 500
+        internal:
+          type: boolean
+          default: true
+    OrderNote:
+      type: object
+      required: [noteId, orderId, note]
+      properties:
+        noteId:
+          type: string
+        orderId:
+          type: string
+        note:
+          type: string
+        internal:
+          type: boolean
+    PriceUpdateRequest:
+      type: object
+      required: [amountCents, currency]
+      properties:
+        amountCents:
+          type: integer
+          minimum: 1
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+    PriceUpdateResponse:
+      type: object
+      required: [productId, amountCents, currency]
+      properties:
+        productId:
+          type: string
+        amountCents:
+          type: integer
+        currency:
+          type: string
+    ErrorResponse:
+      type: object
+      properties:
+        code:
+          type: string
+        message:
+          type: string

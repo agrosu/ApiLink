@@ -1,0 +1,361 @@
+package org.arrowcast.apilink.connector.openapi;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import com.sun.net.httpserver.HttpServer;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.arrowcast.apilink.config.ApiLinkProperties;
+import org.arrowcast.apilink.http.BoundedStreamReader;
+import org.arrowcast.apilink.http.ResponseTooLargeException;
+import org.arrowcast.apilink.http.SharedHttpClientConfig;
+import org.arrowcast.apilink.http.SsrfIpValidator;
+import org.arrowcast.apilink.http.SsrfValidatingDnsResolver;
+import org.arrowcast.apilink.spi.ApiLinkException;
+import org.arrowcast.apilink.spi.CredentialProvider;
+import org.arrowcast.apilink.spi.ExecutionContext;
+import org.arrowcast.apilink.spi.ToolCall;
+import org.arrowcast.apilink.spi.ToolExecutionOutput;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.core.io.DefaultResourceLoader;
+import tools.jackson.databind.ObjectMapper;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class OpenApiConnectorTest {
+
+    private static final String FIXTURE_PATH = "classpath:specs/complex-oas31-fixture.yaml";
+    private static final Clock FIXED_CLOCK = Clock.fixed(Instant.parse("2026-11-30T12:00:00Z"), ZoneOffset.UTC);
+    private static final CredentialProvider.ResolvedCredential STATIC_CREDENTIAL =
+            new CredentialProvider.ResolvedCredential("X-Api-Key", "secret-static-token", null);
+    private static final ExecutionContext TEST_CONTEXT = new ExecutionContext(
+            "default", "MCP_CLIENT", "runtime-token", "corr-1", "mcp-1", "req-1"
+    );
+
+    private static String fixtureSha256;
+
+    private HttpServer server;
+    private CloseableHttpClient oauthHttpClient;
+    private CloseableHttpClient openApiHttpClient;
+    private OpenApiConnector connector;
+
+    private final AtomicInteger requestCount = new AtomicInteger();
+    private final AtomicReference<String> lastMethod = new AtomicReference<>();
+    private final AtomicReference<String> lastRawUri = new AtomicReference<>();
+    private final AtomicReference<String> lastContentType = new AtomicReference<>();
+    private final AtomicReference<String> lastAuthHeader = new AtomicReference<>();
+    private final AtomicReference<String> lastTenantHeader = new AtomicReference<>();
+    private final AtomicReference<String> lastBody = new AtomicReference<>();
+
+    @BeforeAll
+    static void computeFixtureSha() throws Exception {
+        byte[] bytes = Files.readAllBytes(Path.of("src/test/resources/specs/complex-oas31-fixture.yaml"));
+        fixtureSha256 = OpenApiCatalogLoader.sha256Hex(bytes);
+    }
+
+    @BeforeEach
+    void setUp() throws Exception {
+        requestCount.set(0);
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+
+        server.createContext("/categories/", exchange -> {
+            recordRequest(exchange);
+            String path = exchange.getRequestURI().getRawPath();
+            if (path.endsWith("/rate-limited-delta")) {
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.getResponseHeaders().set("Retry-After", "42");
+                exchange.getResponseHeaders().set("X-Request-Id", "req-delta-429");
+                respond(exchange, 429, "{\"error\":\"too_many_requests\"}".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            if (path.endsWith("/rate-limited-date")) {
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.getResponseHeaders().set("Retry-After", "Mon, 30 Nov 2026 12:01:30 GMT");
+                exchange.getResponseHeaders().set("X-Correlation-Id", "corr-date-429");
+                respond(exchange, 429, "{\"error\":\"too_many_requests\"}".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            if (path.endsWith("/oversized")) {
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                byte[] oversized = new byte[1_048_576 + 1];
+                java.util.Arrays.fill(oversized, (byte) 'a');
+                respond(exchange, 200, oversized);
+                return;
+            }
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.getResponseHeaders().set("X-Request-Id", "req-cat-200");
+            respond(exchange, 200, "{\"id\":\"cat-1\"}".getBytes(StandardCharsets.UTF_8));
+        });
+
+        server.createContext("/catalog/search", exchange -> {
+            recordRequest(exchange);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            respond(exchange, 200, "{\"results\":[]}".getBytes(StandardCharsets.UTF_8));
+        });
+
+        server.createContext("/forms/submit", exchange -> {
+            recordRequest(exchange);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            respond(exchange, 200, "{\"accepted\":true}".getBytes(StandardCharsets.UTF_8));
+        });
+
+        server.start();
+
+        String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+        ApiLinkProperties props = buildProperties(baseUrl);
+
+        SsrfValidatingDnsResolver dnsResolver = new SsrfValidatingDnsResolver(new SsrfIpValidator(true));
+        oauthHttpClient = SharedHttpClientConfig.buildOAuthHttpClient(dnsResolver);
+        openApiHttpClient = SharedHttpClientConfig.buildOpenApiHttpClient(dnsResolver, props);
+        SharedHttpClientConfig.ServiceRestClients clients =
+                SharedHttpClientConfig.buildServiceRestClients(oauthHttpClient, openApiHttpClient, props, true);
+
+        OpenApiCatalogLoader loader = new OpenApiCatalogLoader(props, new DefaultResourceLoader());
+        connector = new OpenApiConnector(
+                props,
+                loader.loadAll(),
+                clients,
+                new BoundedStreamReader(),
+                new ObjectMapper(),
+                FIXED_CLOCK
+        );
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        if (server != null) {
+            server.stop(0);
+        }
+        if (oauthHttpClient != null) {
+            oauthHttpClient.close();
+        }
+        if (openApiHttpClient != null) {
+            openApiHttpClient.close();
+        }
+    }
+
+    @Test
+    void ignoresSpecServersAndDispatchesToConfiguredBaseUrlWithRfc3986Encoding() {
+        ToolCall call = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "cat 123"),
+                "query", Map.of("includeArchived", true),
+                "headers", Map.of("X-Tenant-Hint", "eu-west")
+        ));
+
+        ToolExecutionOutput out = connector.execute(call, STATIC_CREDENTIAL);
+
+        assertThat(out.statusCode()).isEqualTo(200);
+        assertThat(out.upstreamRequestId()).isEqualTo("req-cat-200");
+        assertThat(out.retryAfterSeconds()).isEmpty();
+        assertThat(new String(out.rawBodyBytes(), StandardCharsets.UTF_8)).isEqualTo("{\"id\":\"cat-1\"}");
+
+        assertThat(lastMethod.get()).isEqualTo("GET");
+        assertThat(lastRawUri.get()).isEqualTo("/categories/cat%20123?includeArchived=true");
+        assertThat(lastAuthHeader.get()).isEqualTo("secret-static-token");
+        assertThat(lastTenantHeader.get()).isEqualTo("eu-west");
+    }
+
+    @Test
+    void encodesApplicationJsonAndFormUrlEncodedBodies() {
+        ToolCall jsonCall = call("catalog__searchCatalog", Map.of(
+                "body", Map.of("correlationTag", "t-1", "slug", "books")
+        ));
+        ToolExecutionOutput jsonOut = connector.execute(jsonCall, STATIC_CREDENTIAL);
+        assertThat(jsonOut.statusCode()).isEqualTo(200);
+        assertThat(lastMethod.get()).isEqualTo("POST");
+        assertThat(lastContentType.get()).startsWith("application/json");
+        assertThat(lastBody.get()).contains("\"correlationTag\":\"t-1\"").contains("\"slug\":\"books\"");
+
+        ToolCall formCall = call("catalog__submitForm", Map.of(
+                "body", Map.of("code", "PROMO 2026", "quantity", 3)
+        ));
+        ToolExecutionOutput formOut = connector.execute(formCall, STATIC_CREDENTIAL);
+        assertThat(formOut.statusCode()).isEqualTo(200);
+        assertThat(lastMethod.get()).isEqualTo("POST");
+        assertThat(lastContentType.get()).startsWith("application/x-www-form-urlencoded");
+        assertThat(lastBody.get()).contains("code=PROMO+2026").contains("quantity=3");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "../admin",
+            "a/b",
+            "a%2fb",
+            "a%2Fb",
+            "a%2eb",
+            "a\\b",
+            "a%5cb",
+            "a%00b",
+            "a#frag",
+            "a?k=v",
+            "user@evil",
+            "line1\r\nline2",
+            "null\0byte"
+    })
+    void rejectsPathAndQueryTraversalAndInjectionDelimiters(String maliciousValue) {
+        ToolCall pathCall = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", maliciousValue),
+                "query", Map.of("includeArchived", false)
+        ));
+        assertThatThrownBy(() -> connector.execute(pathCall, STATIC_CREDENTIAL))
+                .isInstanceOf(ApiLinkException.class)
+                .satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
+                        .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
+
+        ToolCall queryCall = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "safe-id"),
+                "query", Map.of("includeArchived", maliciousValue)
+        ));
+        assertThatThrownBy(() -> connector.execute(queryCall, STATIC_CREDENTIAL))
+                .isInstanceOf(ApiLinkException.class)
+                .satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
+                        .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
+
+        assertThat(requestCount.get()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "Authorization",
+            "authorization",
+            "Host",
+            "Cookie",
+            "Transfer-Encoding",
+            "Content-Length",
+            "Connection",
+            "TE",
+            "Proxy-Authorization",
+            "X-Forwarded-For",
+            "X-Forwarded-Host",
+            "X-Api-Key"
+    })
+    void rejectsForbiddenHopByHopAndConfiguredStaticHeaders(String forbiddenHeader) {
+        ToolCall call = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "cat-1"),
+                "query", Map.of("includeArchived", false),
+                "headers", Map.of(forbiddenHeader, "injected")
+        ));
+
+        assertThatThrownBy(() -> connector.execute(call, STATIC_CREDENTIAL))
+                .isInstanceOf(ApiLinkException.class)
+                .satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
+                        .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
+        assertThat(requestCount.get()).isZero();
+    }
+
+    @Test
+    void rejectsCrLfInCustomHeaderValues() {
+        ToolCall call = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "cat-1"),
+                "query", Map.of("includeArchived", false),
+                "headers", Map.of("X-Tenant-Hint", "tenant\r\nX-Evil: 1")
+        ));
+
+        assertThatThrownBy(() -> connector.execute(call, STATIC_CREDENTIAL))
+                .isInstanceOf(ApiLinkException.class)
+                .satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
+                        .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
+        assertThat(requestCount.get()).isZero();
+    }
+
+    @Test
+    void parses429RetryAfterDeltaAndHttpDateAndExtractsUpstreamRequestId() {
+        ToolCall deltaCall = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "rate-limited-delta"),
+                "query", Map.of("includeArchived", false)
+        ));
+        ToolExecutionOutput deltaOut = connector.execute(deltaCall, STATIC_CREDENTIAL);
+        assertThat(deltaOut.statusCode()).isEqualTo(429);
+        assertThat(deltaOut.upstreamRequestId()).isEqualTo("req-delta-429");
+        assertThat(deltaOut.retryAfterSeconds()).hasValue(42L);
+
+        ToolCall dateCall = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "rate-limited-date"),
+                "query", Map.of("includeArchived", false)
+        ));
+        ToolExecutionOutput dateOut = connector.execute(dateCall, STATIC_CREDENTIAL);
+        assertThat(dateOut.statusCode()).isEqualTo(429);
+        assertThat(dateOut.upstreamRequestId()).isEqualTo("corr-date-429");
+        assertThat(dateOut.retryAfterSeconds()).hasValue(90L);
+    }
+
+    @Test
+    void abortsOversizedUpstreamResponseBeyondOneMibCap() {
+        ToolCall call = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "oversized"),
+                "query", Map.of("includeArchived", false)
+        ));
+
+        assertThatThrownBy(() -> connector.execute(call, STATIC_CREDENTIAL))
+                .isInstanceOf(ResponseTooLargeException.class);
+    }
+
+    private static ToolCall call(String toolName, Map<String, Object> arguments) {
+        return new ToolCall(toolName, "catalog", arguments, TEST_CONTEXT);
+    }
+
+    private void recordRequest(com.sun.net.httpserver.HttpExchange exchange) throws IOException {
+        requestCount.incrementAndGet();
+        lastMethod.set(exchange.getRequestMethod());
+        lastRawUri.set(exchange.getRequestURI().toASCIIString());
+        lastContentType.set(exchange.getRequestHeaders().getFirst("Content-Type"));
+        lastAuthHeader.set(exchange.getRequestHeaders().getFirst("X-Api-Key"));
+        lastTenantHeader.set(exchange.getRequestHeaders().getFirst("X-Tenant-Hint"));
+        byte[] reqBytes = exchange.getRequestBody().readAllBytes();
+        lastBody.set(new String(reqBytes, StandardCharsets.UTF_8));
+    }
+
+    private static void respond(com.sun.net.httpserver.HttpExchange exchange, int status, byte[] body)
+            throws IOException {
+        exchange.sendResponseHeaders(status, body.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(body);
+        }
+    }
+
+    private static ApiLinkProperties buildProperties(String baseUrl) {
+        ApiLinkProperties.AuthConfig auth = new ApiLinkProperties.AuthConfig(
+                ApiLinkProperties.AuthConfig.TYPE_STATIC_HEADER,
+                null, null, null, null, null, null, null, null, null, null, null,
+                "X-Api-Key", "", "secret-static-token"
+        );
+        ApiLinkProperties.ServiceConfig service = new ApiLinkProperties.ServiceConfig(
+                FIXTURE_PATH,
+                fixtureSha256,
+                baseUrl,
+                List.of("127.0.0.1"),
+                3000,
+                15000,
+                auth,
+                new ApiLinkProperties.ExposeConfig(
+                        List.of("getCategory", "GET /catalog/items", "searchCatalog", "submitForm"),
+                        List.of("searchCatalog"),
+                        List.of("catalog__submitForm")
+                )
+        );
+        return new ApiLinkProperties(
+                1,
+                new ApiLinkProperties.SecurityProperties(List.of("m".repeat(32)), List.of("a".repeat(32)), 65536, List.of()),
+                new ApiLinkProperties.OAuthProperties(false, "", 300, 30, "v1", Map.of()),
+                ApiLinkProperties.DefaultsProperties.standard(),
+                Map.of("catalog", service)
+        );
+    }
+}
