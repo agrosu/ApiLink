@@ -1,0 +1,326 @@
+package org.arrowcast.apilink.oauth;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
+
+import org.arrowcast.apilink.spi.OwnerServiceKey;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/**
+ * Conditional PostgreSQL repository managing {@code oauth_tokens} and
+ * {@code oauth_pending_flows} via short, explicit {@link TransactionTemplate}
+ * boundaries so database connections are never held across outbound HTTP calls.
+ */
+@Repository
+@ConditionalOnProperty(prefix = "apilink.oauth", name = "enabled", havingValue = "true")
+public class JdbcTokenVault {
+
+    private final JdbcClient jdbcClient;
+    private final TransactionTemplate transactionTemplate;
+
+    public JdbcTokenVault(JdbcClient jdbcClient, PlatformTransactionManager transactionManager) {
+        this.jdbcClient = Objects.requireNonNull(jdbcClient, "jdbcClient must not be null");
+        this.transactionTemplate = new TransactionTemplate(
+                Objects.requireNonNull(transactionManager, "transactionManager must not be null"));
+    }
+
+    public Optional<OAuthTokenRecord> findToken(OwnerServiceKey key) {
+        Objects.requireNonNull(key, "key must not be null");
+        return jdbcClient.sql("""
+                SELECT owner_id, service_id, status, key_id,
+                       access_token_iv, access_token_ct,
+                       refresh_token_iv, refresh_token_ct,
+                       token_type, scopes,
+                       access_token_expires_at, refresh_token_expires_at,
+                       last_error_code, version, updated_at
+                FROM oauth_tokens
+                WHERE owner_id = :ownerId AND service_id = :serviceId
+                """)
+                .param("ownerId", key.ownerId())
+                .param("serviceId", key.serviceId())
+                .query(JdbcTokenVault::mapTokenRecord)
+                .optional();
+    }
+
+    public boolean saveRefreshedToken(OAuthTokenRecord updated, long expectedVersion) {
+        Objects.requireNonNull(updated, "updated must not be null");
+        return Boolean.TRUE.equals(transactionTemplate.execute(status -> {
+            int rows = jdbcClient.sql("""
+                    UPDATE oauth_tokens
+                    SET status = :status,
+                        key_id = :keyId,
+                        access_token_iv = :accessTokenIv,
+                        access_token_ct = :accessTokenCt,
+                        refresh_token_iv = :refreshTokenIv,
+                        refresh_token_ct = :refreshTokenCt,
+                        token_type = :tokenType,
+                        scopes = :scopes,
+                        access_token_expires_at = :accessTokenExpiresAt,
+                        refresh_token_expires_at = :refreshTokenExpiresAt,
+                        last_error_code = NULL,
+                        version = version + 1,
+                        updated_at = now()
+                    WHERE owner_id = :ownerId
+                      AND service_id = :serviceId
+                      AND version = :expectedVersion
+                    """)
+                    .param("status", OAuthTokenRecord.Status.ACTIVE.name())
+                    .param("keyId", updated.keyId())
+                    .param("accessTokenIv", updated.accessTokenIv())
+                    .param("accessTokenCt", updated.accessTokenCt())
+                    .param("refreshTokenIv", updated.refreshTokenIv())
+                    .param("refreshTokenCt", updated.refreshTokenCt())
+                    .param("tokenType", updated.tokenType())
+                    .param("scopes", updated.scopes())
+                    .param("accessTokenExpiresAt", toTimestamp(updated.accessTokenExpiresAt()))
+                    .param("refreshTokenExpiresAt", toTimestamp(updated.refreshTokenExpiresAt()))
+                    .param("ownerId", updated.ownerId())
+                    .param("serviceId", updated.serviceId())
+                    .param("expectedVersion", expectedVersion)
+                    .update();
+            return rows == 1;
+        }));
+    }
+
+    public void markReauthRequired(OwnerServiceKey key, String errorCode) {
+        Objects.requireNonNull(key, "key must not be null");
+        String boundedError = errorCode == null ? "reauth_required"
+                : (errorCode.length() > 128 ? errorCode.substring(0, 128) : errorCode);
+        transactionTemplate.executeWithoutResult(status -> jdbcClient.sql("""
+                UPDATE oauth_tokens
+                SET status = :status,
+                    last_error_code = :errorCode,
+                    version = version + 1,
+                    updated_at = now()
+                WHERE owner_id = :ownerId AND service_id = :serviceId
+                """)
+                .param("status", OAuthTokenRecord.Status.REAUTH_REQUIRED.name())
+                .param("errorCode", boundedError)
+                .param("ownerId", key.ownerId())
+                .param("serviceId", key.serviceId())
+                .update());
+    }
+
+    public void upsertInitialToken(OAuthTokenRecord record) {
+        Objects.requireNonNull(record, "record must not be null");
+        transactionTemplate.executeWithoutResult(status -> jdbcClient.sql("""
+                INSERT INTO oauth_tokens (
+                    owner_id, service_id, status, key_id,
+                    access_token_iv, access_token_ct,
+                    refresh_token_iv, refresh_token_ct,
+                    token_type, scopes,
+                    access_token_expires_at, refresh_token_expires_at,
+                    last_error_code, version, updated_at
+                ) VALUES (
+                    :ownerId, :serviceId, :status, :keyId,
+                    :accessTokenIv, :accessTokenCt,
+                    :refreshTokenIv, :refreshTokenCt,
+                    :tokenType, :scopes,
+                    :accessTokenExpiresAt, :refreshTokenExpiresAt,
+                    NULL, 0, now()
+                )
+                ON CONFLICT (owner_id, service_id) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    key_id = EXCLUDED.key_id,
+                    access_token_iv = EXCLUDED.access_token_iv,
+                    access_token_ct = EXCLUDED.access_token_ct,
+                    refresh_token_iv = EXCLUDED.refresh_token_iv,
+                    refresh_token_ct = EXCLUDED.refresh_token_ct,
+                    token_type = EXCLUDED.token_type,
+                    scopes = EXCLUDED.scopes,
+                    access_token_expires_at = EXCLUDED.access_token_expires_at,
+                    refresh_token_expires_at = EXCLUDED.refresh_token_expires_at,
+                    last_error_code = NULL,
+                    version = oauth_tokens.version + 1,
+                    updated_at = now()
+                """)
+                .param("ownerId", record.ownerId())
+                .param("serviceId", record.serviceId())
+                .param("status", OAuthTokenRecord.Status.ACTIVE.name())
+                .param("keyId", record.keyId())
+                .param("accessTokenIv", record.accessTokenIv())
+                .param("accessTokenCt", record.accessTokenCt())
+                .param("refreshTokenIv", record.refreshTokenIv())
+                .param("refreshTokenCt", record.refreshTokenCt())
+                .param("tokenType", record.tokenType())
+                .param("scopes", record.scopes())
+                .param("accessTokenExpiresAt", toTimestamp(record.accessTokenExpiresAt()))
+                .param("refreshTokenExpiresAt", toTimestamp(record.refreshTokenExpiresAt()))
+                .update());
+    }
+
+    public void insertPendingFlow(PendingFlowRecord record) {
+        Objects.requireNonNull(record, "record must not be null");
+        transactionTemplate.executeWithoutResult(status -> {
+            jdbcClient.sql("DELETE FROM oauth_pending_flows WHERE expires_at <= now()").update();
+            jdbcClient.sql("""
+                    INSERT INTO oauth_pending_flows (
+                        state_hash, launch_ticket_hash, owner_id, service_id, key_id,
+                        pkce_verifier_iv, pkce_verifier_ct, browser_binding_hash,
+                        launch_consumed_at, expires_at, created_at
+                    ) VALUES (
+                        :stateHash, :launchTicketHash, :ownerId, :serviceId, :keyId,
+                        :pkceVerifierIv, :pkceVerifierCt, :browserBindingHash,
+                        NULL, :expiresAt, now()
+                    )
+                    """)
+                    .param("stateHash", record.stateHash())
+                    .param("launchTicketHash", record.launchTicketHash())
+                    .param("ownerId", record.ownerId())
+                    .param("serviceId", record.serviceId())
+                    .param("keyId", record.keyId())
+                    .param("pkceVerifierIv", record.pkceVerifierIv())
+                    .param("pkceVerifierCt", record.pkceVerifierCt())
+                    .param("browserBindingHash", record.browserBindingHash())
+                    .param("expiresAt", toTimestamp(record.expiresAt()))
+                    .update();
+        });
+    }
+
+    /**
+     * Atomically marks a one-time launch ticket as consumed and binds the browser-session
+     * {@code state_hash}, {@code browser_binding_hash}, and optional encrypted PKCE verifier
+     * inside a single short PostgreSQL transaction.
+     */
+    public Optional<PendingFlowRecord> consumeLaunchTicket(
+            String launchTicketHash,
+            Function<PendingFlowRecord, PendingFlowRecord> browserSessionBinder
+    ) {
+        Objects.requireNonNull(launchTicketHash, "launchTicketHash must not be null");
+        Objects.requireNonNull(browserSessionBinder, "browserSessionBinder must not be null");
+
+        return transactionTemplate.execute(status -> {
+            Optional<PendingFlowRecord> claimed = jdbcClient.sql("""
+                    UPDATE oauth_pending_flows
+                    SET launch_consumed_at = now()
+                    WHERE launch_ticket_hash = :launchTicketHash
+                      AND launch_consumed_at IS NULL
+                      AND expires_at > now()
+                    RETURNING state_hash, launch_ticket_hash, owner_id, service_id, key_id,
+                              pkce_verifier_iv, pkce_verifier_ct, browser_binding_hash,
+                              launch_consumed_at, expires_at, created_at
+                    """)
+                    .param("launchTicketHash", launchTicketHash)
+                    .query(JdbcTokenVault::mapPendingFlowRecord)
+                    .optional();
+
+            if (claimed.isEmpty()) {
+                return Optional.empty();
+            }
+
+            PendingFlowRecord bound = browserSessionBinder.apply(claimed.get());
+            jdbcClient.sql("""
+                    UPDATE oauth_pending_flows
+                    SET state_hash = :stateHash,
+                        key_id = :keyId,
+                        pkce_verifier_iv = :pkceVerifierIv,
+                        pkce_verifier_ct = :pkceVerifierCt,
+                        browser_binding_hash = :browserBindingHash
+                    WHERE launch_ticket_hash = :launchTicketHash
+                    """)
+                    .param("stateHash", bound.stateHash())
+                    .param("keyId", bound.keyId())
+                    .param("pkceVerifierIv", bound.pkceVerifierIv())
+                    .param("pkceVerifierCt", bound.pkceVerifierCt())
+                    .param("browserBindingHash", bound.browserBindingHash())
+                    .param("launchTicketHash", launchTicketHash)
+                    .update();
+
+            return Optional.of(bound);
+        });
+    }
+
+    public Optional<PendingFlowRecord> consumePendingState(
+            String stateHash,
+            String serviceId,
+            String browserBindingHash
+    ) {
+        Objects.requireNonNull(stateHash, "stateHash must not be null");
+        Objects.requireNonNull(serviceId, "serviceId must not be null");
+        Objects.requireNonNull(browserBindingHash, "browserBindingHash must not be null");
+
+        return transactionTemplate.execute(status -> jdbcClient.sql("""
+                DELETE FROM oauth_pending_flows
+                WHERE state_hash = :stateHash
+                  AND service_id = :serviceId
+                  AND browser_binding_hash = :browserBindingHash
+                  AND launch_consumed_at IS NOT NULL
+                  AND expires_at > now()
+                RETURNING state_hash, launch_ticket_hash, owner_id, service_id, key_id,
+                          pkce_verifier_iv, pkce_verifier_ct, browser_binding_hash,
+                          launch_consumed_at, expires_at, created_at
+                """)
+                .param("stateHash", stateHash)
+                .param("serviceId", serviceId)
+                .param("browserBindingHash", browserBindingHash)
+                .query(JdbcTokenVault::mapPendingFlowRecord)
+                .optional());
+    }
+
+    public void deletePendingStateIfPresent(String stateHash, String serviceId) {
+        if (stateHash == null || stateHash.isBlank() || serviceId == null || serviceId.isBlank()) {
+            return;
+        }
+        transactionTemplate.executeWithoutResult(status -> jdbcClient.sql("""
+                DELETE FROM oauth_pending_flows
+                WHERE state_hash = :stateHash AND service_id = :serviceId
+                """)
+                .param("stateHash", stateHash)
+                .param("serviceId", serviceId)
+                .update());
+    }
+
+    private static OAuthTokenRecord mapTokenRecord(ResultSet rs, int rowNum) throws SQLException {
+        return new OAuthTokenRecord(
+                rs.getString("owner_id"),
+                rs.getString("service_id"),
+                OAuthTokenRecord.Status.valueOf(rs.getString("status")),
+                rs.getString("key_id"),
+                rs.getBytes("access_token_iv"),
+                rs.getBytes("access_token_ct"),
+                rs.getBytes("refresh_token_iv"),
+                rs.getBytes("refresh_token_ct"),
+                rs.getString("token_type"),
+                rs.getString("scopes"),
+                toInstant(rs.getObject("access_token_expires_at", OffsetDateTime.class)),
+                toInstant(rs.getObject("refresh_token_expires_at", OffsetDateTime.class)),
+                rs.getString("last_error_code"),
+                rs.getLong("version"),
+                toInstant(rs.getObject("updated_at", OffsetDateTime.class))
+        );
+    }
+
+    private static PendingFlowRecord mapPendingFlowRecord(ResultSet rs, int rowNum) throws SQLException {
+        return new PendingFlowRecord(
+                rs.getString("state_hash").trim(),
+                rs.getString("launch_ticket_hash").trim(),
+                rs.getString("owner_id"),
+                rs.getString("service_id"),
+                rs.getString("key_id"),
+                rs.getBytes("pkce_verifier_iv"),
+                rs.getBytes("pkce_verifier_ct"),
+                rs.getString("browser_binding_hash").trim(),
+                toInstant(rs.getObject("launch_consumed_at", OffsetDateTime.class)),
+                toInstant(rs.getObject("expires_at", OffsetDateTime.class)),
+                toInstant(rs.getObject("created_at", OffsetDateTime.class))
+        );
+    }
+
+    private static Timestamp toTimestamp(Instant instant) {
+        return instant == null ? null : Timestamp.from(instant);
+    }
+
+    private static Instant toInstant(OffsetDateTime odt) {
+        return odt == null ? null : odt.toInstant();
+    }
+}

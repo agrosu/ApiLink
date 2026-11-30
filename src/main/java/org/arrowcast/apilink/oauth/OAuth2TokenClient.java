@@ -1,0 +1,356 @@
+package org.arrowcast.apilink.oauth;
+
+import java.io.IOException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.Base64;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+import org.arrowcast.apilink.config.ApiLinkProperties;
+import org.arrowcast.apilink.http.BoundedStreamReader;
+import org.arrowcast.apilink.http.SharedHttpClientConfig;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.stereotype.Component;
+import org.springframework.util.LinkedMultiValueMap;
+import org.springframework.util.MultiValueMap;
+import org.springframework.web.client.RestClient;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+/**
+ * Conditional RFC 6749 OAuth 2.0 token endpoint client supporting authorization-code
+ * exchanges and refresh-token grants over the dedicated OAuth Apache HttpClient 5 pool.
+ */
+@Component
+@ConditionalOnProperty(prefix = "apilink.oauth", name = "enabled", havingValue = "true")
+public class OAuth2TokenClient {
+
+    public static final int MAX_TOKEN_RESPONSE_BYTES = 262_144;
+    public static final long DEFAULT_EXPIRES_IN_SECONDS = 3_600L;
+    public static final long DEFAULT_RETRY_AFTER_SECONDS = 60L;
+
+    private static final Set<String> PERMANENT_REAUTH_ERRORS = Set.of(
+            "invalid_grant",
+            "invalid_client",
+            "unauthorized_client"
+    );
+    private static final Set<String> RESERVED_FORM_KEYS = Set.of(
+            "grant_type", "code", "redirect_uri", "code_verifier",
+            "refresh_token", "client_id", "client_secret"
+    );
+
+    private final ApiLinkProperties properties;
+    private final SharedHttpClientConfig.ServiceRestClients serviceRestClients;
+    private final BoundedStreamReader boundedStreamReader;
+    private final ObjectMapper objectMapper;
+    private final Clock clock;
+
+    @Autowired
+    public OAuth2TokenClient(
+            ApiLinkProperties properties,
+            SharedHttpClientConfig.ServiceRestClients serviceRestClients,
+            BoundedStreamReader boundedStreamReader,
+            ObjectMapper objectMapper
+    ) {
+        this(properties, serviceRestClients, boundedStreamReader, objectMapper, Clock.systemUTC());
+    }
+
+    OAuth2TokenClient(
+            ApiLinkProperties properties,
+            SharedHttpClientConfig.ServiceRestClients serviceRestClients,
+            BoundedStreamReader boundedStreamReader,
+            ObjectMapper objectMapper,
+            Clock clock
+    ) {
+        this.properties = Objects.requireNonNull(properties, "properties must not be null");
+        this.serviceRestClients = Objects.requireNonNull(serviceRestClients, "serviceRestClients must not be null");
+        this.boundedStreamReader = Objects.requireNonNull(boundedStreamReader, "boundedStreamReader must not be null");
+        this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
+    }
+
+    public TokenResponse exchangeAuthorizationCode(
+            String serviceId,
+            String code,
+            String redirectUri,
+            String codeVerifier
+    ) {
+        ApiLinkProperties.AuthConfig auth = requireOAuthAuthConfig(serviceId);
+        MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
+        form.add("grant_type", "authorization_code");
+        form.add("code", code);
+        form.add("redirect_uri", redirectUri);
+        if (codeVerifier != null && !codeVerifier.isBlank()) {
+            form.add("code_verifier", codeVerifier);
+        }
+        return executeTokenRequest(serviceId, auth, form);
+    }
+
+    public TokenResponse refreshAccessToken(String serviceId, String refreshToken) {
+        ApiLinkProperties.AuthConfig auth = requireOAuthAuthConfig(serviceId);
+        MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
+        form.add("grant_type", "refresh_token");
+        form.add("refresh_token", refreshToken);
+        return executeTokenRequest(serviceId, auth, form);
+    }
+
+    private TokenResponse executeTokenRequest(
+            String serviceId,
+            ApiLinkProperties.AuthConfig auth,
+            MultiValueMap<String, String> form
+    ) {
+        String method = auth.effectiveClientAuthMethod();
+        String basicAuthHeader = null;
+        switch (method) {
+            case "client_secret_basic" -> {
+                String encodedId = URLEncoder.encode(auth.clientId(), StandardCharsets.UTF_8);
+                String encodedSecret = URLEncoder.encode(auth.clientSecret(), StandardCharsets.UTF_8);
+                String raw = encodedId + ":" + encodedSecret;
+                basicAuthHeader = "Basic " + Base64.getEncoder().encodeToString(raw.getBytes(StandardCharsets.UTF_8));
+            }
+            case "client_secret_post" -> {
+                form.add("client_id", auth.clientId());
+                form.add("client_secret", auth.clientSecret());
+            }
+            case "none" -> form.add("client_id", auth.clientId());
+            default -> throw new IllegalStateException("Unsupported OAuth client_auth_method: " + method);
+        }
+
+        for (Map.Entry<String, String> extra : auth.extraTokenParams().entrySet()) {
+            if (extra.getKey() != null && !RESERVED_FORM_KEYS.contains(extra.getKey()) && extra.getValue() != null) {
+                form.add(extra.getKey(), extra.getValue());
+            }
+        }
+
+        RestClient client = serviceRestClients.oauthClient(serviceId);
+        RestClient.RequestBodySpec requestSpec = client.post()
+                .uri(auth.tokenUrl())
+                .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                .accept(MediaType.APPLICATION_JSON);
+        if (basicAuthHeader != null) {
+            requestSpec = requestSpec.header(HttpHeaders.AUTHORIZATION, basicAuthHeader);
+        }
+
+        RawTokenHttpResponse rawResponse;
+        try {
+            rawResponse = requestSpec
+                    .body(form)
+                    .exchange((req, res) -> {
+                        int status = res.getStatusCode().value();
+                        String retryAfter = res.getHeaders().getFirst(HttpHeaders.RETRY_AFTER);
+                        byte[] bodyBytes = boundedStreamReader.read(
+                                res.getBody(), res.getHeaders().getContentLength(), MAX_TOKEN_RESPONSE_BYTES);
+                        return new RawTokenHttpResponse(status, retryAfter, bodyBytes);
+                    });
+        } catch (RuntimeException ex) {
+            throw TokenExchangeException.transientFailure("token_endpoint_io_error", ex);
+        }
+
+        if (rawResponse == null) {
+            throw TokenExchangeException.transientFailure("empty_token_response", null);
+        }
+
+        if (rawResponse.status() == 429) {
+            long retryAfter = parseRetryAfterSeconds(rawResponse.retryAfterHeader(), clock);
+            throw TokenExchangeException.rateLimited(retryAfter);
+        }
+
+        if (rawResponse.status() >= 500) {
+            throw TokenExchangeException.transientFailure("upstream_http_" + rawResponse.status(), null);
+        }
+
+        JsonNode json = parseJsonOrFail(rawResponse.bodyBytes(), rawResponse.status());
+
+        if (rawResponse.status() < 200 || rawResponse.status() >= 300) {
+            String errorCode = extractBoundedErrorCode(json, "upstream_http_" + rawResponse.status());
+            if (PERMANENT_REAUTH_ERRORS.contains(errorCode)) {
+                throw TokenExchangeException.permanentReauth(errorCode);
+            }
+            throw TokenExchangeException.transientFailure(errorCode, null);
+        }
+
+        String accessToken = textOrNull(json, "access_token");
+        if (accessToken == null || accessToken.isBlank()) {
+            throw TokenExchangeException.transientFailure("missing_access_token", null);
+        }
+
+        String refreshToken = textOrNull(json, "refresh_token");
+        String tokenType = textOrNull(json, "token_type");
+        if (tokenType == null || tokenType.isBlank()) {
+            tokenType = "Bearer";
+        }
+        String scope = textOrNull(json, "scope");
+
+        Instant now = clock.instant();
+        long expiresIn = longOrDefault(json, "expires_in", DEFAULT_EXPIRES_IN_SECONDS);
+        Instant accessExpiresAt = now.plusSeconds(expiresIn > 0 ? expiresIn : DEFAULT_EXPIRES_IN_SECONDS);
+
+        Instant refreshExpiresAt = null;
+        long refreshExpiresIn = longOrDefault(json, "refresh_token_expires_in", -1L);
+        if (refreshExpiresIn <= 0) {
+            refreshExpiresIn = longOrDefault(json, "x_refresh_token_expires_in", -1L);
+        }
+        if (refreshExpiresIn > 0) {
+            refreshExpiresAt = now.plusSeconds(refreshExpiresIn);
+        }
+
+        return new TokenResponse(
+                accessToken,
+                refreshToken,
+                tokenType,
+                scope,
+                accessExpiresAt,
+                refreshExpiresAt
+        );
+    }
+
+    private JsonNode parseJsonOrFail(byte[] bodyBytes, int statusCode) {
+        if (bodyBytes == null || bodyBytes.length == 0) {
+            throw TokenExchangeException.transientFailure("empty_body_http_" + statusCode, null);
+        }
+        try {
+            return objectMapper.readTree(bodyBytes);
+        } catch (RuntimeException ex) {
+            throw TokenExchangeException.transientFailure("malformed_token_json", ex);
+        }
+    }
+
+    private ApiLinkProperties.AuthConfig requireOAuthAuthConfig(String serviceId) {
+        ApiLinkProperties.ServiceConfig service = properties.services().get(serviceId);
+        if (service == null || service.auth() == null || !service.auth().isOAuth2AuthorizationCode()) {
+            throw new IllegalArgumentException("Service '" + serviceId + "' is not configured for OAuth 2.0");
+        }
+        return service.auth();
+    }
+
+    private static String extractBoundedErrorCode(JsonNode json, String fallback) {
+        String code = textOrNull(json, "error");
+        if (code == null || code.isBlank()) {
+            return fallback;
+        }
+        String cleaned = code.replace('\r', ' ').replace('\n', ' ').trim();
+        return cleaned.length() > 64 ? cleaned.substring(0, 64) : cleaned;
+    }
+
+    private static String textOrNull(JsonNode node, String field) {
+        if (node == null || !node.isObject() || !node.has(field) || node.get(field).isNull()) {
+            return null;
+        }
+        return node.get(field).asString();
+    }
+
+    private static long longOrDefault(JsonNode node, String field, long defaultValue) {
+        if (node == null || !node.isObject() || !node.has(field) || node.get(field).isNull()) {
+            return defaultValue;
+        }
+        JsonNode value = node.get(field);
+        if (value.isNumber()) {
+            return value.longValue();
+        }
+        try {
+            return Long.parseLong(value.asString().trim());
+        } catch (RuntimeException ex) {
+            return defaultValue;
+        }
+    }
+
+    public static long parseRetryAfterSeconds(String headerValue, Clock clock) {
+        if (headerValue == null || headerValue.isBlank()) {
+            return DEFAULT_RETRY_AFTER_SECONDS;
+        }
+        String trimmed = headerValue.trim();
+        try {
+            long seconds = Long.parseLong(trimmed);
+            return Math.max(1L, seconds);
+        } catch (NumberFormatException ignored) {
+            // Try HTTP-date format
+        }
+        try {
+            Instant target = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+            long seconds = Duration.between(clock.instant(), target).getSeconds();
+            return Math.max(1L, seconds);
+        } catch (RuntimeException ignored) {
+            return DEFAULT_RETRY_AFTER_SECONDS;
+        }
+    }
+
+    private record RawTokenHttpResponse(int status, String retryAfterHeader, byte[] bodyBytes) {
+    }
+
+    public record TokenResponse(
+            String accessToken,
+            String refreshToken,
+            String tokenType,
+            String scopes,
+            Instant accessTokenExpiresAt,
+            Instant refreshTokenExpiresAt
+    ) {
+        @Override
+        public String toString() {
+            return "TokenResponse[accessToken=[REDACTED], hasRefreshToken="
+                    + (refreshToken != null && !refreshToken.isBlank())
+                    + ", tokenType=" + tokenType
+                    + ", accessTokenExpiresAt=" + accessTokenExpiresAt + "]";
+        }
+    }
+
+    public static final class TokenExchangeException extends RuntimeException {
+
+        private final String errorCode;
+        private final boolean permanentReauthRequired;
+        private final boolean rateLimited;
+        private final long retryAfterSeconds;
+
+        private TokenExchangeException(
+                String errorCode,
+                boolean permanentReauthRequired,
+                boolean rateLimited,
+                long retryAfterSeconds,
+                Throwable cause
+        ) {
+            super("OAuth token exchange failed: " + errorCode, cause);
+            this.errorCode = errorCode;
+            this.permanentReauthRequired = permanentReauthRequired;
+            this.rateLimited = rateLimited;
+            this.retryAfterSeconds = retryAfterSeconds;
+        }
+
+        public static TokenExchangeException permanentReauth(String errorCode) {
+            return new TokenExchangeException(errorCode, true, false, 0L, null);
+        }
+
+        public static TokenExchangeException rateLimited(long retryAfterSeconds) {
+            return new TokenExchangeException("upstream_429", false, true, Math.max(1L, retryAfterSeconds), null);
+        }
+
+        public static TokenExchangeException transientFailure(String errorCode, Throwable cause) {
+            return new TokenExchangeException(errorCode, false, false, 0L, cause);
+        }
+
+        public String errorCode() {
+            return errorCode;
+        }
+
+        public boolean isPermanentReauthRequired() {
+            return permanentReauthRequired;
+        }
+
+        public boolean isRateLimited() {
+            return rateLimited;
+        }
+
+        public long retryAfterSeconds() {
+            return retryAfterSeconds;
+        }
+    }
+}

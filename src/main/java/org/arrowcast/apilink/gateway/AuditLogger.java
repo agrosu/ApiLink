@@ -1,0 +1,283 @@
+package org.arrowcast.apilink.gateway;
+
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import org.arrowcast.apilink.spi.ActionType;
+import org.arrowcast.apilink.spi.ExecutionContext;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.spi.LoggingEventBuilder;
+import org.springframework.stereotype.Component;
+
+/**
+ * Emits single-line ECS-compatible structured audit events via SLF4J {@code addKeyValue}
+ * and records bounded-cardinality Micrometer metrics. Never logs bearer tokens,
+ * OAuth query parameters, cookies, or raw upstream payloads.
+ */
+@Component
+public class AuditLogger {
+
+    public static final String EVENT_TOOL_ATTEMPT = "TOOL_ATTEMPT";
+    public static final String EVENT_TOOL_RESULT = "TOOL_RESULT";
+    public static final String EVENT_TOOL_DENIED = "TOOL_DENIED";
+    public static final String EVENT_OAUTH_LINK_STARTED = "OAUTH_LINK_STARTED";
+    public static final String EVENT_OAUTH_LINK_COMPLETED = "OAUTH_LINK_COMPLETED";
+    public static final String EVENT_OAUTH_LINK_FAILED = "OAUTH_LINK_FAILED";
+    public static final String EVENT_OAUTH_REFRESH_FAILED = "OAUTH_REFRESH_FAILED";
+    public static final String EVENT_OAUTH_REAUTH_REQUIRED = "OAUTH_REAUTH_REQUIRED";
+    public static final String EVENT_AUTH_REJECTED = "AUTH_REJECTED";
+
+    public static final String METRIC_TOOL_CALLS = "apilink.tool.calls";
+    public static final String METRIC_TOOL_DURATION = "apilink.tool.duration";
+    public static final String METRIC_UPSTREAM_DURATION = "apilink.upstream.duration";
+    public static final String METRIC_PII_REDACTIONS = "apilink.pii.redactions";
+    public static final String METRIC_OAUTH_REAUTH_REQUIRED = "apilink.oauth.reauth.required";
+    public static final String METRIC_OAUTH_REFRESH_PERSIST_FAILURES = "apilink.oauth.refresh.persist.failures";
+
+    private static final String UNKNOWN_TAG = "_unknown";
+    private static final int MAX_SANITIZED_LENGTH = 128;
+
+    private static final Logger log = LoggerFactory.getLogger(AuditLogger.class);
+
+    private final MeterRegistry meterRegistry;
+
+    public AuditLogger(MeterRegistry meterRegistry) {
+        this.meterRegistry = Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
+    }
+
+    public void logToolAttempt(
+            ExecutionContext context,
+            String serviceId,
+            String toolName,
+            String pathTemplate,
+            ActionType actionType
+    ) {
+        LoggingEventBuilder event = log.atInfo()
+                .addKeyValue("event_type", EVENT_TOOL_ATTEMPT);
+        addExecutionContext(event, context);
+        event.addKeyValue("service_id", sanitize(serviceId))
+                .addKeyValue("tool_name", sanitize(toolName))
+                .addKeyValue("path_template", sanitize(pathTemplate))
+                .addKeyValue("action_type", actionType == null ? ActionType.UNKNOWN.name() : actionType.name())
+                .addKeyValue("decision", "ATTEMPT")
+                .log("Tool execution attempt");
+    }
+
+    public void logToolResult(
+            ExecutionContext context,
+            String serviceId,
+            String toolName,
+            String pathTemplate,
+            ActionType actionType,
+            String httpMethod,
+            String decision,
+            String upstreamRequestId,
+            int upstreamStatus,
+            long latencyMsTotal,
+            long latencyMsUpstream,
+            int redactedFieldCount,
+            boolean responseTruncated,
+            int responseBytes
+    ) {
+        String safeTool = sanitize(toolName);
+        String safeMethod = sanitizeOrUnknown(httpMethod);
+        String safeOutcome = sanitizeOrUnknown(decision);
+
+        LoggingEventBuilder event = log.atInfo()
+                .addKeyValue("event_type", EVENT_TOOL_RESULT);
+        addExecutionContext(event, context);
+        event.addKeyValue("service_id", sanitize(serviceId))
+                .addKeyValue("tool_name", safeTool)
+                .addKeyValue("path_template", sanitize(pathTemplate))
+                .addKeyValue("action_type", actionType == null ? ActionType.UNKNOWN.name() : actionType.name())
+                .addKeyValue("decision", safeOutcome)
+                .addKeyValue("upstream_request_id", sanitize(upstreamRequestId))
+                .addKeyValue("upstream_status", upstreamStatus)
+                .addKeyValue("latency_ms_total", Math.max(0L, latencyMsTotal))
+                .addKeyValue("latency_ms_upstream", Math.max(0L, latencyMsUpstream))
+                .addKeyValue("redacted_field_count", Math.max(0, redactedFieldCount))
+                .addKeyValue("response_truncated", responseTruncated)
+                .addKeyValue("response_bytes", Math.max(0, responseBytes))
+                .log("Tool execution completed");
+
+        String metricTool = safeTool.isEmpty() ? UNKNOWN_TAG : safeTool;
+        Counter.builder(METRIC_TOOL_CALLS)
+                .tag("tool", metricTool)
+                .tag("method", safeMethod)
+                .tag("outcome", safeOutcome)
+                .register(meterRegistry)
+                .increment();
+        Timer.builder(METRIC_TOOL_DURATION)
+                .tag("tool", metricTool)
+                .tag("method", safeMethod)
+                .tag("outcome", safeOutcome)
+                .register(meterRegistry)
+                .record(Math.max(0L, latencyMsTotal), TimeUnit.MILLISECONDS);
+        if (latencyMsUpstream >= 0L) {
+            Timer.builder(METRIC_UPSTREAM_DURATION)
+                    .tag("tool", metricTool)
+                    .tag("method", safeMethod)
+                    .tag("outcome", safeOutcome)
+                    .register(meterRegistry)
+                    .record(latencyMsUpstream, TimeUnit.MILLISECONDS);
+        }
+        if (redactedFieldCount > 0) {
+            Counter.builder(METRIC_PII_REDACTIONS)
+                    .tag("tool", metricTool)
+                    .register(meterRegistry)
+                    .increment(redactedFieldCount);
+        }
+    }
+
+    public void logToolDenied(
+            ExecutionContext context,
+            String serviceId,
+            String toolName,
+            String pathTemplate,
+            String httpMethod,
+            String decision,
+            long latencyMsTotal,
+            boolean knownTool
+    ) {
+        String safeTool = sanitize(toolName);
+        String safeMethod = sanitizeOrUnknown(httpMethod);
+        String safeDecision = sanitizeOrUnknown(decision);
+
+        LoggingEventBuilder event = log.atWarn()
+                .addKeyValue("event_type", EVENT_TOOL_DENIED);
+        addExecutionContext(event, context);
+        event.addKeyValue("service_id", sanitize(serviceId))
+                .addKeyValue("tool_name", safeTool)
+                .addKeyValue("path_template", sanitize(pathTemplate))
+                .addKeyValue("decision", safeDecision)
+                .addKeyValue("latency_ms_total", Math.max(0L, latencyMsTotal))
+                .log("Tool invocation denied");
+
+        String metricTool = (knownTool && !safeTool.isEmpty()) ? safeTool : UNKNOWN_TAG;
+        Counter.builder(METRIC_TOOL_CALLS)
+                .tag("tool", metricTool)
+                .tag("method", safeMethod)
+                .tag("outcome", safeDecision)
+                .register(meterRegistry)
+                .increment();
+        Timer.builder(METRIC_TOOL_DURATION)
+                .tag("tool", metricTool)
+                .tag("method", safeMethod)
+                .tag("outcome", safeDecision)
+                .register(meterRegistry)
+                .record(Math.max(0L, latencyMsTotal), TimeUnit.MILLISECONDS);
+    }
+
+    public void logOAuthLinkStarted(String ownerId, String serviceId, String correlationId) {
+        log.atInfo()
+                .addKeyValue("event_type", EVENT_OAUTH_LINK_STARTED)
+                .addKeyValue("owner_id", sanitize(ownerId))
+                .addKeyValue("service_id", sanitize(serviceId))
+                .addKeyValue("correlation_id", sanitize(correlationId))
+                .addKeyValue("decision", "STARTED")
+                .log("OAuth link flow started");
+    }
+
+    public void logOAuthLinkCompleted(String ownerId, String serviceId, String correlationId) {
+        log.atInfo()
+                .addKeyValue("event_type", EVENT_OAUTH_LINK_COMPLETED)
+                .addKeyValue("owner_id", sanitize(ownerId))
+                .addKeyValue("service_id", sanitize(serviceId))
+                .addKeyValue("correlation_id", sanitize(correlationId))
+                .addKeyValue("decision", "COMPLETED")
+                .log("OAuth link flow completed");
+    }
+
+    public void logOAuthLinkFailed(String ownerId, String serviceId, String errorCode, String correlationId) {
+        log.atWarn()
+                .addKeyValue("event_type", EVENT_OAUTH_LINK_FAILED)
+                .addKeyValue("owner_id", sanitize(ownerId))
+                .addKeyValue("service_id", sanitize(serviceId))
+                .addKeyValue("correlation_id", sanitize(correlationId))
+                .addKeyValue("decision", sanitizeOrUnknown(errorCode))
+                .log("OAuth link flow failed");
+    }
+
+    public void logOAuthRefreshFailed(
+            String ownerId,
+            String serviceId,
+            String errorCode,
+            boolean persistenceFailure
+    ) {
+        String safeService = sanitizeOrUnknown(serviceId);
+        LoggingEventBuilder event = persistenceFailure ? log.atError() : log.atWarn();
+        event.addKeyValue("event_type", EVENT_OAUTH_REFRESH_FAILED)
+                .addKeyValue("owner_id", sanitize(ownerId))
+                .addKeyValue("service_id", safeService)
+                .addKeyValue("decision", sanitizeOrUnknown(errorCode))
+                .addKeyValue("persistence_failure", persistenceFailure)
+                .log(persistenceFailure
+                        ? "OAuth token refresh succeeded upstream but failed to persist"
+                        : "OAuth token refresh failed");
+
+        if (persistenceFailure) {
+            Counter.builder(METRIC_OAUTH_REFRESH_PERSIST_FAILURES)
+                    .tag("service", safeService)
+                    .register(meterRegistry)
+                    .increment();
+        }
+    }
+
+    public void logOAuthReauthRequired(String ownerId, String serviceId, String errorCode) {
+        String safeService = sanitizeOrUnknown(serviceId);
+        log.atWarn()
+                .addKeyValue("event_type", EVENT_OAUTH_REAUTH_REQUIRED)
+                .addKeyValue("owner_id", sanitize(ownerId))
+                .addKeyValue("service_id", safeService)
+                .addKeyValue("decision", sanitizeOrUnknown(errorCode))
+                .log("OAuth service marked REAUTH_REQUIRED");
+
+        Counter.builder(METRIC_OAUTH_REAUTH_REQUIRED)
+                .tag("service", safeService)
+                .register(meterRegistry)
+                .increment();
+    }
+
+    public void logAuthRejected(String path, int httpStatus, String reason, String correlationId) {
+        log.atWarn()
+                .addKeyValue("event_type", EVENT_AUTH_REJECTED)
+                .addKeyValue("path_template", sanitize(path))
+                .addKeyValue("upstream_status", httpStatus)
+                .addKeyValue("decision", sanitizeOrUnknown(reason))
+                .addKeyValue("correlation_id", sanitize(correlationId))
+                .log("Inbound authentication or authorization rejected");
+    }
+
+    private static void addExecutionContext(LoggingEventBuilder event, ExecutionContext context) {
+        if (context == null) {
+            return;
+        }
+        event.addKeyValue("trace_id", sanitize(context.correlationId()))
+                .addKeyValue("correlation_id", sanitize(context.correlationId()))
+                .addKeyValue("mcp_request_id", sanitize(context.mcpRequestId()))
+                .addKeyValue("apilink_request_id", sanitize(context.apilinkRequestId()))
+                .addKeyValue("owner_id", sanitize(context.ownerId()))
+                .addKeyValue("actor_type", sanitize(context.actorType()))
+                .addKeyValue("actor_id", sanitize(context.actorId()));
+    }
+
+    private static String sanitize(String value) {
+        if (value == null || value.isEmpty()) {
+            return "";
+        }
+        String cleaned = value.replace('\r', ' ').replace('\n', ' ').trim();
+        if (cleaned.length() > MAX_SANITIZED_LENGTH) {
+            return cleaned.substring(0, MAX_SANITIZED_LENGTH);
+        }
+        return cleaned;
+    }
+
+    private static String sanitizeOrUnknown(String value) {
+        String cleaned = sanitize(value);
+        return cleaned.isEmpty() ? UNKNOWN_TAG : cleaned;
+    }
+}
