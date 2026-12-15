@@ -29,6 +29,7 @@ public class AuditLogger {
     public static final String EVENT_OAUTH_LINK_FAILED = "OAUTH_LINK_FAILED";
     public static final String EVENT_OAUTH_REFRESH_FAILED = "OAUTH_REFRESH_FAILED";
     public static final String EVENT_OAUTH_REAUTH_REQUIRED = "OAUTH_REAUTH_REQUIRED";
+    public static final String EVENT_OAUTH_KEYS_ROTATED = "OAUTH_KEYS_ROTATED";
     public static final String EVENT_AUTH_REJECTED = "AUTH_REJECTED";
 
     public static final String METRIC_TOOL_CALLS = "apilink.tool.calls";
@@ -37,6 +38,17 @@ public class AuditLogger {
     public static final String METRIC_PII_REDACTIONS = "apilink.pii.redactions";
     public static final String METRIC_OAUTH_REAUTH_REQUIRED = "apilink.oauth.reauth.required";
     public static final String METRIC_OAUTH_REFRESH_PERSIST_FAILURES = "apilink.oauth.refresh.persist.failures";
+    public static final String METRIC_AUTH_REJECTED = "apilink.auth.rejected";
+
+    private static final java.util.Set<String> KNOWN_AUTH_REJECTION_REASONS = java.util.Set.of(
+            "INVALID_MCP_TOKEN",
+            "MCP_ACCESS_DENIED",
+            "INVALID_ADMIN_TOKEN",
+            "ADMIN_ACCESS_DENIED",
+            "ROUTE_DENIED",
+            "DISALLOWED_MCP_ORIGIN",
+            "MCP_PAYLOAD_TOO_LARGE"
+    );
 
     private static final String UNKNOWN_TAG = "_unknown";
     private static final int MAX_SANITIZED_LENGTH = 128;
@@ -242,14 +254,41 @@ public class AuditLogger {
                 .increment();
     }
 
+    public void logOAuthKeysRotated(
+            String activeKeyId,
+            int rotatedCount,
+            int skippedCount,
+            int failedCount,
+            String correlationId
+    ) {
+        log.atInfo()
+                .addKeyValue("event_type", EVENT_OAUTH_KEYS_ROTATED)
+                .addKeyValue("active_key_id", sanitize(activeKeyId))
+                .addKeyValue("rotated_count", Math.max(0, rotatedCount))
+                .addKeyValue("skipped_count", Math.max(0, skippedCount))
+                .addKeyValue("failed_count", Math.max(0, failedCount))
+                .addKeyValue("correlation_id", sanitize(correlationId))
+                .addKeyValue("decision", failedCount > 0 ? "PARTIAL" : "COMPLETED")
+                .log("OAuth token vault key rotation completed");
+    }
+
     public void logAuthRejected(String path, int httpStatus, String reason, String correlationId) {
+        String safeReason = sanitizeOrUnknown(reason);
         log.atWarn()
                 .addKeyValue("event_type", EVENT_AUTH_REJECTED)
-                .addKeyValue("path_template", sanitize(path))
-                .addKeyValue("upstream_status", httpStatus)
-                .addKeyValue("decision", sanitizeOrUnknown(reason))
+                .addKeyValue("request_path", sanitize(path))
+                .addKeyValue("http_status", httpStatus)
+                .addKeyValue("decision", safeReason)
                 .addKeyValue("correlation_id", sanitize(correlationId))
                 .log("Inbound authentication or authorization rejected");
+
+        String metricReason = KNOWN_AUTH_REJECTION_REASONS.contains(safeReason) ? safeReason : UNKNOWN_TAG;
+        String metricStatus = (httpStatus >= 100 && httpStatus <= 599) ? String.valueOf(httpStatus) : UNKNOWN_TAG;
+        Counter.builder(METRIC_AUTH_REJECTED)
+                .tag("reason", metricReason)
+                .tag("status", metricStatus)
+                .register(meterRegistry)
+                .increment();
     }
 
     private static void addExecutionContext(LoggingEventBuilder event, ExecutionContext context) {

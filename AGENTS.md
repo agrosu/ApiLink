@@ -12,7 +12,7 @@ Guide for AI coding agents working in the **ApiLink** repository (`org.arrowcast
 ```bash
 ./mvnw verify          # Run unit & Testcontainers integration tests
 ./mvnw spring-boot:run -Dspring-boot.run.profiles=local # Start locally (with docker compose postgres)
-./mvnw clean package   # Build executable JAR (target/api-link-0.0.1-SNAPSHOT.jar)
+./mvnw clean package   # Build executable JAR (target/api-link-0.2.0-SNAPSHOT.jar)
 ```
 
 ## Non-Negotiables

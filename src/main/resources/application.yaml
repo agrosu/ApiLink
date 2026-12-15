@@ -83,6 +83,16 @@ apilink:
         - secret
         - token
         - authorization
+      exclude-field-names:
+        - nextPageToken
+        - pageToken
+        - continuationToken
+        - cursorToken
+        - tokenCount
+        - maxTokens
+        - emailVerified
+        - phoneVerified
+        - phoneType
       built-in-patterns:
         - email
         - phone

@@ -190,6 +190,18 @@ public class ApiLinkConfigValidator implements InitializingBean {
         if (Boolean.TRUE.equals(pii.enabled()) && (pii.mask() == null || pii.mask().isBlank())) {
             violations.add("apilink.defaults.pii-redaction.mask must not be blank when redaction is enabled");
         }
+        for (int i = 0; i < pii.fieldNames().size(); i++) {
+            String fieldName = pii.fieldNames().get(i);
+            if (fieldName == null || fieldName.isBlank()) {
+                violations.add("apilink.defaults.pii-redaction.field-names[" + i + "] must not be blank");
+            }
+        }
+        for (int i = 0; i < pii.excludeFieldNames().size(); i++) {
+            String excluded = pii.excludeFieldNames().get(i);
+            if (excluded == null || excluded.isBlank()) {
+                violations.add("apilink.defaults.pii-redaction.exclude-field-names[" + i + "] must not be blank");
+            }
+        }
         for (String builtIn : pii.builtInPatterns()) {
             if (builtIn == null || !VALID_BUILT_IN_PII_PATTERNS.contains(builtIn.toLowerCase(Locale.ROOT))) {
                 violations.add("apilink.defaults.pii-redaction.built-in-patterns contains unsupported entry: " + builtIn);

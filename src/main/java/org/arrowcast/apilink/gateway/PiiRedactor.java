@@ -39,7 +39,8 @@ public class PiiRedactor {
 
     private final boolean enabled;
     private final String mask;
-    private final List<String> lowerFieldNames;
+    private final List<List<String>> sensitiveSegmentSequences;
+    private final java.util.Set<String> normalizedExcludedFields;
     private final List<Pattern> patterns;
 
     @Autowired
@@ -51,10 +52,16 @@ public class PiiRedactor {
         Objects.requireNonNull(config, "config must not be null");
         this.enabled = Boolean.TRUE.equals(config.enabled());
         this.mask = config.mask() == null || config.mask().isEmpty() ? "[REDACTED]" : config.mask();
-        this.lowerFieldNames = config.fieldNames().stream()
+        this.sensitiveSegmentSequences = config.fieldNames().stream()
                 .filter(f -> f != null && !f.isBlank())
-                .map(f -> f.trim().toLowerCase(Locale.ROOT))
+                .map(PiiRedactor::splitIdentifierSegments)
+                .filter(segments -> !segments.isEmpty())
                 .toList();
+        this.normalizedExcludedFields = config.excludeFieldNames().stream()
+                .filter(f -> f != null && !f.isBlank())
+                .map(PiiRedactor::normalizeIdentifier)
+                .filter(s -> !s.isEmpty())
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
 
         List<Pattern> compiled = new ArrayList<>();
         for (String name : config.builtInPatterns()) {
@@ -152,9 +159,82 @@ public class PiiRedactor {
         if (fieldName == null || fieldName.isEmpty()) {
             return false;
         }
-        String lower = fieldName.toLowerCase(Locale.ROOT);
-        for (String sensitive : lowerFieldNames) {
-            if (lower.contains(sensitive)) {
+        String normalized = normalizeIdentifier(fieldName);
+        if (normalized.isEmpty() || normalizedExcludedFields.contains(normalized)) {
+            return false;
+        }
+        List<String> segments = splitIdentifierSegments(fieldName);
+        if (segments.isEmpty()) {
+            return false;
+        }
+        for (List<String> sensitiveSeq : sensitiveSegmentSequences) {
+            if (containsContiguousSubsequence(segments, sensitiveSeq)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static List<String> splitIdentifierSegments(String fieldName) {
+        if (fieldName == null || fieldName.isEmpty()) {
+            return List.of();
+        }
+        List<String> segments = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        int len = fieldName.length();
+        for (int i = 0; i < len; i++) {
+            char ch = fieldName.charAt(i);
+            if (!Character.isLetterOrDigit(ch)) {
+                flushSegment(current, segments);
+                continue;
+            }
+            if (!current.isEmpty() && Character.isUpperCase(ch)) {
+                char prev = fieldName.charAt(i - 1);
+                boolean prevLowerOrDigit = Character.isLowerCase(prev) || Character.isDigit(prev);
+                boolean nextIsLower = (i + 1 < len) && Character.isLowerCase(fieldName.charAt(i + 1));
+                if (prevLowerOrDigit || (Character.isUpperCase(prev) && nextIsLower)) {
+                    flushSegment(current, segments);
+                }
+            }
+            current.append(Character.toLowerCase(ch));
+        }
+        flushSegment(current, segments);
+        return List.copyOf(segments);
+    }
+
+    private static void flushSegment(StringBuilder current, List<String> segments) {
+        if (!current.isEmpty()) {
+            segments.add(current.toString());
+            current.setLength(0);
+        }
+    }
+
+    private static String normalizeIdentifier(String fieldName) {
+        StringBuilder sb = new StringBuilder(fieldName.length());
+        for (int i = 0; i < fieldName.length(); i++) {
+            char ch = fieldName.charAt(i);
+            if (Character.isLetterOrDigit(ch)) {
+                sb.append(Character.toLowerCase(ch));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static boolean containsContiguousSubsequence(List<String> haystack, List<String> needle) {
+        int needleSize = needle.size();
+        int limit = haystack.size() - needleSize;
+        if (needleSize == 0 || limit < 0) {
+            return false;
+        }
+        for (int i = 0; i <= limit; i++) {
+            boolean allMatch = true;
+            for (int j = 0; j < needleSize; j++) {
+                if (!haystack.get(i + j).equals(needle.get(j))) {
+                    allMatch = false;
+                    break;
+                }
+            }
+            if (allMatch) {
                 return true;
             }
         }

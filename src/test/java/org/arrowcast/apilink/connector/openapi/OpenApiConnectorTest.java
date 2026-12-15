@@ -209,7 +209,7 @@ class OpenApiConnectorTest {
             "line1\r\nline2",
             "null\0byte"
     })
-    void rejectsPathAndQueryTraversalAndInjectionDelimiters(String maliciousValue) {
+    void rejectsPathTraversalAndInjectionDelimiters(String maliciousValue) {
         ToolCall pathCall = call("catalog__getCategory", Map.of(
                 "path", Map.of("categoryId", maliciousValue),
                 "query", Map.of("includeArchived", false)
@@ -219,9 +219,21 @@ class OpenApiConnectorTest {
                 .satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
                         .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
 
+        assertThat(requestCount.get()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "a%00b",
+            "line1\r\nline2",
+            "line1\rline2",
+            "line1\nline2",
+            "null\0byte"
+    })
+    void rejectsCrLfAndNullBytesInQueryValues(String maliciousQueryValue) {
         ToolCall queryCall = call("catalog__getCategory", Map.of(
                 "path", Map.of("categoryId", "safe-id"),
-                "query", Map.of("includeArchived", maliciousValue)
+                "query", Map.of("includeArchived", maliciousQueryValue)
         ));
         assertThatThrownBy(() -> connector.execute(queryCall, STATIC_CREDENTIAL))
                 .isInstanceOf(ApiLinkException.class)
@@ -229,6 +241,37 @@ class OpenApiConnectorTest {
                         .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
 
         assertThat(requestCount.get()).isZero();
+    }
+
+    @Test
+    void acceptsAndRfc3986EncodesLegitimateSpecialCharsInQueryParams() {
+        ToolCall emailCall = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "cat-1"),
+                "query", Map.of("includeArchived", "alice@example.com")
+        ));
+        assertThat(connector.execute(emailCall, STATIC_CREDENTIAL).statusCode()).isEqualTo(200);
+        assertThat(lastRawUri.get()).isEqualTo("/categories/cat-1?includeArchived=alice%40example.com");
+
+        ToolCall tzCall = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "cat-1"),
+                "query", Map.of("includeArchived", "America/Chicago")
+        ));
+        assertThat(connector.execute(tzCall, STATIC_CREDENTIAL).statusCode()).isEqualTo(200);
+        assertThat(lastRawUri.get()).isEqualTo("/categories/cat-1?includeArchived=America%2FChicago");
+
+        ToolCall questionCall = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "cat-1"),
+                "query", Map.of("includeArchived", "a?k=v")
+        ));
+        assertThat(connector.execute(questionCall, STATIC_CREDENTIAL).statusCode()).isEqualTo(200);
+        assertThat(lastRawUri.get()).isEqualTo("/categories/cat-1?includeArchived=a%3Fk%3Dv");
+
+        ToolCall hashCall = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "cat-1"),
+                "query", Map.of("includeArchived", "a#frag")
+        ));
+        assertThat(connector.execute(hashCall, STATIC_CREDENTIAL).statusCode()).isEqualTo(200);
+        assertThat(lastRawUri.get()).isEqualTo("/categories/cat-1?includeArchived=a%23frag");
     }
 
     @ParameterizedTest

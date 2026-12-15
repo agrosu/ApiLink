@@ -21,12 +21,10 @@ public record PendingFlowRecord(
 ) {
 
     public PendingFlowRecord {
-        Objects.requireNonNull(stateHash, "stateHash must not be null");
         Objects.requireNonNull(launchTicketHash, "launchTicketHash must not be null");
         Objects.requireNonNull(ownerId, "ownerId must not be null");
         Objects.requireNonNull(serviceId, "serviceId must not be null");
         Objects.requireNonNull(keyId, "keyId must not be null");
-        Objects.requireNonNull(browserBindingHash, "browserBindingHash must not be null");
         Objects.requireNonNull(expiresAt, "expiresAt must not be null");
         pkceVerifierIv = pkceVerifierIv == null ? null : pkceVerifierIv.clone();
         pkceVerifierCt = pkceVerifierCt == null ? null : pkceVerifierCt.clone();

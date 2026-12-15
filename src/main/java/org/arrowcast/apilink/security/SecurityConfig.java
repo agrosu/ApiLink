@@ -83,7 +83,7 @@ public class SecurityConfig {
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .addFilterBefore(mcpAuthFilter, UsernamePasswordAuthenticationFilter.class)
                 .addFilterAfter(requestGuardFilter, AuthorizationFilter.class)
-                .addFilterAfter(auditFilter, AuthorizationFilter.class)
+                .addFilterAfter(auditFilter, McpRequestGuardFilter.class)
                 .authorizeHttpRequests(auth -> auth.anyRequest().hasAuthority(ROLE_MCP))
                 .exceptionHandling(ex -> ex
                         .authenticationEntryPoint((req, res, authEx) ->

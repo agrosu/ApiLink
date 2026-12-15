@@ -12,7 +12,9 @@ import java.util.regex.Pattern;
 import com.networknt.schema.Error;
 import com.networknt.schema.Schema;
 import com.networknt.schema.SchemaRegistry;
+import com.networknt.schema.dialect.Dialect;
 import com.networknt.schema.dialect.Dialects;
+import com.networknt.schema.keyword.NonValidationKeyword;
 import org.arrowcast.apilink.config.ApiLinkProperties;
 import org.arrowcast.apilink.connector.openapi.OpenApiConnector;
 import org.arrowcast.apilink.connector.openapi.OpenApiOperationSpec;
@@ -79,7 +81,10 @@ public class ToolInvocationPipeline {
         this.auditLogger = Objects.requireNonNull(auditLogger, "auditLogger must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
 
-        SchemaRegistry schemaRegistry = SchemaRegistry.withDialect(Dialects.getDraft202012());
+        Dialect dialect = Dialect.builder(Dialects.getDraft202012())
+                .keyword(new NonValidationKeyword("discriminator"))
+                .build();
+        SchemaRegistry schemaRegistry = SchemaRegistry.withDialect(dialect);
         Map<String, Schema> schemas = new LinkedHashMap<>();
         for (String toolName : openApiConnector.activeToolNames()) {
             OpenApiOperationSpec op = openApiConnector.findOperation(toolName).orElseThrow();

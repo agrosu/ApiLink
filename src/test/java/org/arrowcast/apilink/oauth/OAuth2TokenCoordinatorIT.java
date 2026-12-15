@@ -209,6 +209,72 @@ class OAuth2TokenCoordinatorIT {
     }
 
     @Test
+    void doesNotClobberConcurrentlyRotatedTokenOnInvalidGrantForStaleVersion() throws Exception {
+        seedToken("access-old-v0", "refresh-stale-v0", Instant.now().minusSeconds(30));
+        mockUpstream.setTokenDelayMs(350);
+        mockUpstream.setRefreshMode(MockUpstreamServer.RefreshMode.INVALID_GRANT);
+
+        double beforeCount = meterRegistry.find(AuditLogger.METRIC_OAUTH_REAUTH_REQUIRED)
+                .tag("service", "shop").counter() == null
+                ? 0.0
+                : meterRegistry.find(AuditLogger.METRIC_OAUTH_REAUTH_REQUIRED).tag("service", "shop").counter().count();
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<CredentialProvider.ResolvedCredential> inFlight = pool.submit(() -> coordinator.resolve(shopKey));
+            // Let worker complete Tx 1 (reading version 0) and block on slow IdP HTTP call
+            Thread.sleep(100);
+
+            // Simulate another gateway instance rotating version 0 -> version 1 with a fresh valid token
+            TokenCipher.EncryptedPayload encAccess = tokenCipher.encrypt(
+                    "v1",
+                    "access-fresh-from-peer-v1".getBytes(StandardCharsets.UTF_8),
+                    AesGcmKeyRingTokenCipher.accessTokenAad("default", "shop")
+            );
+            TokenCipher.EncryptedPayload encRefresh = tokenCipher.encrypt(
+                    "v1",
+                    "refresh-fresh-from-peer-v1".getBytes(StandardCharsets.UTF_8),
+                    AesGcmKeyRingTokenCipher.refreshTokenAad("default", "shop")
+            );
+            boolean peerSaved = tokenVault.saveRefreshedToken(new OAuthTokenRecord(
+                    "default",
+                    "shop",
+                    OAuthTokenRecord.Status.ACTIVE,
+                    "v1",
+                    encAccess.iv(),
+                    encAccess.ciphertext(),
+                    encRefresh.iv(),
+                    encRefresh.ciphertext(),
+                    "Bearer",
+                    "orders.read",
+                    Instant.now().plusSeconds(3600),
+                    Instant.now().plusSeconds(86400),
+                    null,
+                    1L,
+                    Instant.now()
+            ), 0L);
+            assertThat(peerSaved).isTrue();
+
+            // Worker receives invalid_grant, CAS markReauthRequired(..., 0L) returns false, re-reads fresh v1 token
+            CredentialProvider.ResolvedCredential resolved = inFlight.get(5, TimeUnit.SECONDS);
+            assertThat(resolved.headerValue()).isEqualTo("Bearer access-fresh-from-peer-v1");
+            assertThat(resolved.tokenVersion()).hasValue(1L);
+
+            OAuthTokenRecord record = tokenVault.findToken(shopKey).orElseThrow();
+            assertThat(record.status()).isEqualTo(OAuthTokenRecord.Status.ACTIVE);
+            assertThat(record.version()).isEqualTo(1L);
+
+            double afterCount = meterRegistry.find(AuditLogger.METRIC_OAUTH_REAUTH_REQUIRED)
+                    .tag("service", "shop").counter() == null
+                    ? 0.0
+                    : meterRegistry.find(AuditLogger.METRIC_OAUTH_REAUTH_REQUIRED).tag("service", "shop").counter().count();
+            assertThat(afterCount).isEqualTo(beforeCount);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     void leavesRowUnchangedOnTransient5xxFailure() {
         seedToken("access-old", "refresh-valid", Instant.now().minusSeconds(30));
         mockUpstream.setRefreshMode(MockUpstreamServer.RefreshMode.SERVER_ERROR);

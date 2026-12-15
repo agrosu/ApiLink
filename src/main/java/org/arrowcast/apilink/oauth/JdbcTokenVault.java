@@ -5,6 +5,7 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
@@ -92,23 +93,29 @@ public class JdbcTokenVault {
         }));
     }
 
-    public void markReauthRequired(OwnerServiceKey key, String errorCode) {
+    public boolean markReauthRequired(OwnerServiceKey key, String errorCode, long expectedVersion) {
         Objects.requireNonNull(key, "key must not be null");
         String boundedError = errorCode == null ? "reauth_required"
                 : (errorCode.length() > 128 ? errorCode.substring(0, 128) : errorCode);
-        transactionTemplate.executeWithoutResult(status -> jdbcClient.sql("""
-                UPDATE oauth_tokens
-                SET status = :status,
-                    last_error_code = :errorCode,
-                    version = version + 1,
-                    updated_at = now()
-                WHERE owner_id = :ownerId AND service_id = :serviceId
-                """)
-                .param("status", OAuthTokenRecord.Status.REAUTH_REQUIRED.name())
-                .param("errorCode", boundedError)
-                .param("ownerId", key.ownerId())
-                .param("serviceId", key.serviceId())
-                .update());
+        return Boolean.TRUE.equals(transactionTemplate.execute(status -> {
+            int rows = jdbcClient.sql("""
+                    UPDATE oauth_tokens
+                    SET status = :status,
+                        last_error_code = :errorCode,
+                        version = version + 1,
+                        updated_at = now()
+                    WHERE owner_id = :ownerId
+                      AND service_id = :serviceId
+                      AND version = :expectedVersion
+                    """)
+                    .param("status", OAuthTokenRecord.Status.REAUTH_REQUIRED.name())
+                    .param("errorCode", boundedError)
+                    .param("ownerId", key.ownerId())
+                    .param("serviceId", key.serviceId())
+                    .param("expectedVersion", expectedVersion)
+                    .update();
+            return rows == 1;
+        }));
     }
 
     public void upsertInitialToken(OAuthTokenRecord record) {
@@ -267,17 +274,91 @@ public class JdbcTokenVault {
                 .optional());
     }
 
-    public void deletePendingStateIfPresent(String stateHash, String serviceId) {
-        if (stateHash == null || stateHash.isBlank() || serviceId == null || serviceId.isBlank()) {
-            return;
+    public List<OAuthTokenRecord> findTokensNotUsingKey(String activeKeyId, int limit) {
+        return findTokensNotUsingKey(activeKeyId, "", "", limit);
+    }
+
+    public List<OAuthTokenRecord> findTokensNotUsingKey(
+            String activeKeyId,
+            String afterOwnerId,
+            String afterServiceId,
+            int limit
+    ) {
+        Objects.requireNonNull(activeKeyId, "activeKeyId must not be null");
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be > 0");
         }
-        transactionTemplate.executeWithoutResult(status -> jdbcClient.sql("""
-                DELETE FROM oauth_pending_flows
-                WHERE state_hash = :stateHash AND service_id = :serviceId
+        String cursorOwner = afterOwnerId == null ? "" : afterOwnerId;
+        String cursorService = afterServiceId == null ? "" : afterServiceId;
+        return jdbcClient.sql("""
+                SELECT owner_id, service_id, status, key_id,
+                       access_token_iv, access_token_ct,
+                       refresh_token_iv, refresh_token_ct,
+                       token_type, scopes,
+                       access_token_expires_at, refresh_token_expires_at,
+                       last_error_code, version, updated_at
+                FROM oauth_tokens
+                WHERE key_id <> :activeKeyId
+                  AND (owner_id > :afterOwnerId OR (owner_id = :afterOwnerId AND service_id > :afterServiceId))
+                ORDER BY owner_id, service_id
+                LIMIT :limit
                 """)
-                .param("stateHash", stateHash)
-                .param("serviceId", serviceId)
-                .update());
+                .param("activeKeyId", activeKeyId)
+                .param("afterOwnerId", cursorOwner)
+                .param("afterServiceId", cursorService)
+                .param("limit", limit)
+                .query(JdbcTokenVault::mapTokenRecord)
+                .list();
+    }
+
+    public boolean reencryptToken(OAuthTokenRecord updated, long expectedVersion) {
+        Objects.requireNonNull(updated, "updated must not be null");
+        return Boolean.TRUE.equals(transactionTemplate.execute(status -> {
+            int rows = jdbcClient.sql("""
+                    UPDATE oauth_tokens
+                    SET key_id = :keyId,
+                        access_token_iv = :accessTokenIv,
+                        access_token_ct = :accessTokenCt,
+                        refresh_token_iv = :refreshTokenIv,
+                        refresh_token_ct = :refreshTokenCt,
+                        version = version + 1,
+                        updated_at = now()
+                    WHERE owner_id = :ownerId
+                      AND service_id = :serviceId
+                      AND version = :expectedVersion
+                    """)
+                    .param("keyId", updated.keyId())
+                    .param("accessTokenIv", updated.accessTokenIv())
+                    .param("accessTokenCt", updated.accessTokenCt())
+                    .param("refreshTokenIv", updated.refreshTokenIv())
+                    .param("refreshTokenCt", updated.refreshTokenCt())
+                    .param("ownerId", updated.ownerId())
+                    .param("serviceId", updated.serviceId())
+                    .param("expectedVersion", expectedVersion)
+                    .update();
+            return rows == 1;
+        }));
+    }
+
+    public boolean deletePendingStateIfPresent(String stateHash, String serviceId, String browserBindingHash) {
+        if (stateHash == null || stateHash.isBlank()
+                || serviceId == null || serviceId.isBlank()
+                || browserBindingHash == null || browserBindingHash.isBlank()) {
+            return false;
+        }
+        return Boolean.TRUE.equals(transactionTemplate.execute(status -> {
+            int rows = jdbcClient.sql("""
+                    DELETE FROM oauth_pending_flows
+                    WHERE state_hash = :stateHash
+                      AND service_id = :serviceId
+                      AND browser_binding_hash = :browserBindingHash
+                    """)
+                    .param("stateHash", stateHash)
+                    .param("serviceId", serviceId)
+                    .param("browserBindingHash", browserBindingHash)
+                    .update();
+            return rows > 0;
+        }));
     }
 
     private static OAuthTokenRecord mapTokenRecord(ResultSet rs, int rowNum) throws SQLException {
@@ -301,15 +382,17 @@ public class JdbcTokenVault {
     }
 
     private static PendingFlowRecord mapPendingFlowRecord(ResultSet rs, int rowNum) throws SQLException {
+        String stateHash = rs.getString("state_hash");
+        String browserBindingHash = rs.getString("browser_binding_hash");
         return new PendingFlowRecord(
-                rs.getString("state_hash").trim(),
+                stateHash == null ? null : stateHash.trim(),
                 rs.getString("launch_ticket_hash").trim(),
                 rs.getString("owner_id"),
                 rs.getString("service_id"),
                 rs.getString("key_id"),
                 rs.getBytes("pkce_verifier_iv"),
                 rs.getBytes("pkce_verifier_ct"),
-                rs.getString("browser_binding_hash").trim(),
+                browserBindingHash == null ? null : browserBindingHash.trim(),
                 toInstant(rs.getObject("launch_consumed_at", OffsetDateTime.class)),
                 toInstant(rs.getObject("expires_at", OffsetDateTime.class)),
                 toInstant(rs.getObject("created_at", OffsetDateTime.class))
