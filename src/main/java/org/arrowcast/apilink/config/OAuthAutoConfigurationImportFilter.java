@@ -4,6 +4,7 @@ import java.util.Set;
 
 import org.springframework.boot.autoconfigure.AutoConfigurationImportFilter;
 import org.springframework.boot.autoconfigure.AutoConfigurationMetadata;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.EnvironmentAware;
 import org.springframework.core.env.Environment;
 
@@ -44,7 +45,15 @@ public final class OAuthAutoConfigurationImportFilter implements AutoConfigurati
     }
 
     private boolean isOAuthEnabled() {
-        return environment != null
-                && Boolean.parseBoolean(environment.getProperty(OAUTH_ENABLED_PROPERTY, "false"));
+        if (environment == null) {
+            return false;
+        }
+        try {
+            return Binder.get(environment)
+                    .bind(OAUTH_ENABLED_PROPERTY, Boolean.class)
+                    .orElse(false);
+        } catch (RuntimeException ex) {
+            return false;
+        }
     }
 }

@@ -27,4 +27,12 @@ public record ToolCall(
                 : Collections.unmodifiableMap(new LinkedHashMap<>(arguments));
         Objects.requireNonNull(context, "context must not be null");
     }
+
+    @Override
+    public String toString() {
+        return "ToolCall[toolName=" + toolName
+                + ", serviceId=" + serviceId
+                + ", argumentKeys=" + arguments.keySet()
+                + ", context=" + context + "]";
+    }
 }

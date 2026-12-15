@@ -1,5 +1,8 @@
 package org.arrowcast.apilink.spi;
 
+import java.util.Arrays;
+import java.util.Objects;
+
 /**
  * Authenticated encryption SPI for protecting OAuth 2.0 tokens and PKCE verifiers at rest.
  */
@@ -33,6 +36,27 @@ public interface TokenCipher {
         @Override
         public byte[] ciphertext() {
             return ciphertext.clone();
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof EncryptedPayload other)) {
+                return false;
+            }
+            return Objects.equals(keyId, other.keyId)
+                    && Arrays.equals(iv, other.iv)
+                    && Arrays.equals(ciphertext, other.ciphertext);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hashCode(keyId);
+            result = 31 * result + Arrays.hashCode(iv);
+            result = 31 * result + Arrays.hashCode(ciphertext);
+            return result;
         }
 
         @Override

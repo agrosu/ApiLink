@@ -12,6 +12,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import org.arrowcast.apilink.http.SsrfIpValidator;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.core.env.Environment;
 import org.springframework.core.env.Profiles;
@@ -32,8 +33,6 @@ public class ApiLinkConfigValidator implements InitializingBean {
 
     private static final Pattern SERVICE_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]{1,32}$");
     private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
-    private static final Pattern IPV4_LITERAL_PATTERN = Pattern.compile("^\\d{1,3}(\\.\\d{1,3}){3}$");
-    private static final Pattern NUMERIC_OR_HEX_HOST_PATTERN = Pattern.compile("^(?:\\d+|0[xX][0-9a-fA-F]+)$");
     private static final Pattern HEADER_NAME_PATTERN = Pattern.compile("^[!#$%&'*+\\-.^_`|~0-9a-zA-Z]+$");
 
     private static final Set<String> VALID_CLIENT_AUTH_METHODS = Set.of(
@@ -136,6 +135,10 @@ public class ApiLinkConfigValidator implements InitializingBean {
             String token = tokens.get(i);
             if (token == null || token.isBlank()) {
                 violations.add(propertyName + "[" + i + "] must not be blank");
+                continue;
+            }
+            if (containsWhitespaceOrControl(token)) {
+                violations.add(propertyName + "[" + i + "] must not contain whitespace or control characters");
                 continue;
             }
             if (!localProfile && token.length() < MIN_BEARER_TOKEN_LENGTH) {
@@ -304,7 +307,7 @@ public class ApiLinkConfigValidator implements InitializingBean {
 
             validateSpec(prefix, service, violations);
             Set<String> normalizedAllowedHosts = validateAllowedHosts(prefix, service.allowedHosts(), localProfile, violations);
-            validateAbsoluteUrl(prefix + ".base-url", service.baseUrl(), localProfile, normalizedAllowedHosts, false, violations);
+            validateAbsoluteUrl(prefix + ".base-url", service.baseUrl(), localProfile, normalizedAllowedHosts, true, violations);
 
             if (service.connectTimeoutMs() != null && service.connectTimeoutMs() <= 0) {
                 violations.add(prefix + ".connect-timeout-ms must be > 0");
@@ -356,7 +359,7 @@ public class ApiLinkConfigValidator implements InitializingBean {
                 violations.add(prefix + ".allowed-hosts[" + i + "] must not be blank");
                 continue;
             }
-            String host = rawHost.trim().toLowerCase(Locale.ROOT);
+            String host = SsrfIpValidator.normalizeHostForMatch(rawHost);
             if (host.contains("*") || host.contains("/") || host.contains("://") || host.contains(" ")) {
                 violations.add(prefix + ".allowed-hosts[" + i + "] must be an exact hostname without scheme, path, or wildcards");
                 continue;
@@ -479,7 +482,7 @@ public class ApiLinkConfigValidator implements InitializingBean {
             violations.add(propertyName + " must not contain query parameters or fragments");
         }
 
-        String normalizedHost = host.toLowerCase(Locale.ROOT);
+        String normalizedHost = SsrfIpValidator.normalizeHostForMatch(host);
         if (!localProfile && isRawIpLiteral(normalizedHost)) {
             violations.add(propertyName + " must not use a raw IP literal outside local profile");
         }
@@ -489,14 +492,17 @@ public class ApiLinkConfigValidator implements InitializingBean {
     }
 
     static boolean isRawIpLiteral(String host) {
-        if (host == null || host.isEmpty()) {
-            return false;
+        return SsrfIpValidator.isRawIpLiteral(host);
+    }
+
+    private static boolean containsWhitespaceOrControl(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (Character.isWhitespace(ch) || ch <= 0x1F || ch == 0x7F) {
+                return true;
+            }
         }
-        if (host.startsWith("[") || host.contains(":")) {
-            return true;
-        }
-        return IPV4_LITERAL_PATTERN.matcher(host).matches()
-                || NUMERIC_OR_HEX_HOST_PATTERN.matcher(host).matches();
+        return false;
     }
 
     private static boolean containsCrLf(String value) {

@@ -12,6 +12,7 @@ import java.util.Base64;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import org.arrowcast.apilink.config.ApiLinkProperties;
 import org.arrowcast.apilink.http.BoundedStreamReader;
@@ -37,7 +38,10 @@ public class OAuth2TokenClient {
 
     public static final int MAX_TOKEN_RESPONSE_BYTES = 262_144;
     public static final long DEFAULT_EXPIRES_IN_SECONDS = 3_600L;
+    public static final long MAX_EXPIRES_IN_SECONDS = 315_360_000L; // 10 years
     public static final long DEFAULT_RETRY_AFTER_SECONDS = 60L;
+
+    private static final Pattern TOKEN_TYPE_PATTERN = Pattern.compile("^[!#$%&'*+\\-.^_`|~0-9a-zA-Z]{1,32}$");
 
     private static final Set<String> PERMANENT_REAUTH_ERRORS = Set.of(
             "invalid_grant",
@@ -183,17 +187,31 @@ public class OAuth2TokenClient {
         if (accessToken == null || accessToken.isBlank()) {
             throw TokenExchangeException.transientFailure("missing_access_token", null);
         }
+        if (containsControlChar(accessToken)) {
+            throw TokenExchangeException.transientFailure("invalid_access_token", null);
+        }
 
         String refreshToken = textOrNull(json, "refresh_token");
+        if (refreshToken != null && containsControlChar(refreshToken)) {
+            throw TokenExchangeException.transientFailure("invalid_refresh_token", null);
+        }
         String tokenType = textOrNull(json, "token_type");
         if (tokenType == null || tokenType.isBlank()) {
             tokenType = "Bearer";
+        } else {
+            tokenType = tokenType.trim();
+            if (!TOKEN_TYPE_PATTERN.matcher(tokenType).matches()) {
+                throw TokenExchangeException.transientFailure("invalid_token_type", null);
+            }
         }
         String scope = textOrNull(json, "scope");
 
         Instant now = clock.instant();
         long expiresIn = longOrDefault(json, "expires_in", DEFAULT_EXPIRES_IN_SECONDS);
-        Instant accessExpiresAt = now.plusSeconds(expiresIn > 0 ? expiresIn : DEFAULT_EXPIRES_IN_SECONDS);
+        long boundedExpiresIn = expiresIn > 0
+                ? Math.min(expiresIn, MAX_EXPIRES_IN_SECONDS)
+                : DEFAULT_EXPIRES_IN_SECONDS;
+        Instant accessExpiresAt = now.plusSeconds(boundedExpiresIn);
 
         Instant refreshExpiresAt = null;
         long refreshExpiresIn = longOrDefault(json, "refresh_token_expires_in", -1L);
@@ -201,7 +219,7 @@ public class OAuth2TokenClient {
             refreshExpiresIn = longOrDefault(json, "x_refresh_token_expires_in", -1L);
         }
         if (refreshExpiresIn > 0) {
-            refreshExpiresAt = now.plusSeconds(refreshExpiresIn);
+            refreshExpiresAt = now.plusSeconds(Math.min(refreshExpiresIn, MAX_EXPIRES_IN_SECONDS));
         }
 
         return new TokenResponse(
@@ -243,17 +261,24 @@ public class OAuth2TokenClient {
     }
 
     private static String textOrNull(JsonNode node, String field) {
-        if (node == null || !node.isObject() || !node.has(field) || node.get(field).isNull()) {
+        if (node == null || !node.isObject() || !node.has(field)) {
             return null;
         }
-        return node.get(field).asString();
+        JsonNode value = node.get(field);
+        if (value == null || value.isNull() || !value.isValueNode()) {
+            return null;
+        }
+        return value.asString();
     }
 
     private static long longOrDefault(JsonNode node, String field, long defaultValue) {
-        if (node == null || !node.isObject() || !node.has(field) || node.get(field).isNull()) {
+        if (node == null || !node.isObject() || !node.has(field)) {
             return defaultValue;
         }
         JsonNode value = node.get(field);
+        if (value == null || value.isNull() || !value.isValueNode()) {
+            return defaultValue;
+        }
         if (value.isNumber()) {
             return value.longValue();
         }
@@ -262,6 +287,16 @@ public class OAuth2TokenClient {
         } catch (RuntimeException ex) {
             return defaultValue;
         }
+    }
+
+    private static boolean containsControlChar(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch <= 0x1F || ch == 0x7F) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static long parseRetryAfterSeconds(String headerValue, Clock clock) {

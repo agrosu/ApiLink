@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -80,11 +81,16 @@ public final class McpRequestGuardFilter extends OncePerRequestFilter {
         String correlationId = resolveCorrelationId(request);
         request.setAttribute(ATTR_CORRELATION_ID, correlationId);
 
-        // 1. Enforce Origin allowlist when Origin header is present
-        String origin = request.getHeader(HttpHeaders.ORIGIN);
-        if (origin != null && !origin.isBlank()) {
-            String normalizedOrigin = origin.trim().toLowerCase(Locale.ROOT);
-            if (!allowedOriginsLower.contains(normalizedOrigin)) {
+        // 1. Enforce Origin allowlist (fail-closed on duplicate, blank, or unlisted Origin headers)
+        Enumeration<String> origins = request.getHeaders(HttpHeaders.ORIGIN);
+        if (origins != null && origins.hasMoreElements()) {
+            String firstOrigin = origins.nextElement();
+            boolean hasDuplicate = origins.hasMoreElements();
+            boolean validOrigin = !hasDuplicate
+                    && firstOrigin != null
+                    && !firstOrigin.isBlank()
+                    && allowedOriginsLower.contains(firstOrigin.trim().toLowerCase(Locale.ROOT));
+            if (!validOrigin) {
                 auditLogger.logAuthRejected(request.getRequestURI(), HttpServletResponse.SC_FORBIDDEN,
                         "DISALLOWED_MCP_ORIGIN", correlationId);
                 writeError(response, HttpServletResponse.SC_FORBIDDEN, "DISALLOWED_MCP_ORIGIN");
@@ -156,10 +162,10 @@ public final class McpRequestGuardFilter extends OncePerRequestFilter {
         int total = 0;
         int read;
         while ((read = inputStream.read(buffer)) != -1) {
-            total += read;
-            if (total > maxBytes) {
+            if (read > maxBytes - total) {
                 return null;
             }
+            total += read;
             out.write(buffer, 0, read);
         }
         return out.toByteArray();

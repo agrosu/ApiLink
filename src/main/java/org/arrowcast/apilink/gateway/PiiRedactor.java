@@ -32,7 +32,7 @@ public class PiiRedactor {
 
     private static final Map<String, String> BUILT_IN_PATTERN_SPECS = Map.of(
             "email", "(?i)[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}",
-            "phone", "(?:\\+\\d{1,3}[\\s.\\-]?(?:\\(\\d{1,4}\\)[\\s.\\-]?)?\\d{2,4}[\\s.\\-]\\d{3,4}(?:[\\s.\\-]\\d{2,4})?|\\(\\d{3}\\)[\\s.\\-]?\\d{3}[\\s.\\-]\\d{4}|\\b\\d{3}[\\s.\\-]\\d{3}[\\s.\\-]\\d{4}\\b)",
+            "phone", "(?:\\+\\d{1,3}[\\s.\\-]?(?:\\(\\d{1,4}\\)[\\s.\\-]?)?\\d{2,4}[\\s.\\-]\\d{3,4}(?:[\\s.\\-]\\d{2,4})?|\\+[1-9]\\d{6,14}\\b|\\(\\d{3}\\)[\\s.\\-]?\\d{3}[\\s.\\-]\\d{4}|\\b\\d{3}[\\s.\\-]\\d{3}[\\s.\\-]\\d{4}\\b)",
             "jwt", "eyJ[A-Za-z0-9_\\-]{10,}\\.[A-Za-z0-9_\\-]{10,}\\.[A-Za-z0-9_\\-]{10,}",
             "bearer", "(?i)\\bBearer\\s+[A-Za-z0-9\\-._~+/]+=*"
     );
@@ -83,13 +83,26 @@ public class PiiRedactor {
     }
 
     public RedactionResult redact(JsonNode rootNode) {
+        return redact(rootNode, null);
+    }
+
+    /**
+     * Redacts a {@link JsonNode} tree. When {@code truncatedSourceField} is provided (from a
+     * {@link JsonTruncator} wrapper whose top-level array was moved under {@code "data"}) and
+     * matches a configured sensitive field name, the root {@code "data"} property is redacted as a
+     * sensitive field so truncation cannot bypass field-name redaction.
+     */
+    public RedactionResult redact(JsonNode rootNode, String truncatedSourceField) {
         Objects.requireNonNull(rootNode, "rootNode must not be null");
         if (!enabled) {
             return new RedactionResult(rootNode, 0);
         }
         try {
             RedactionCounter counter = new RedactionCounter();
-            JsonNode sanitized = walk(rootNode, 0, counter);
+            boolean redactRootData = truncatedSourceField != null
+                    && !truncatedSourceField.isEmpty()
+                    && isSensitiveFieldName(truncatedSourceField);
+            JsonNode sanitized = walk(rootNode, 0, counter, redactRootData);
             return new RedactionResult(sanitized, counter.count);
         } catch (ApiLinkException ex) {
             throw ex;
@@ -114,7 +127,7 @@ public class PiiRedactor {
         }
     }
 
-    private JsonNode walk(JsonNode node, int depth, RedactionCounter counter) {
+    private JsonNode walk(JsonNode node, int depth, RedactionCounter counter, boolean redactRootData) {
         if (depth > MAX_DEPTH) {
             throw ApiLinkException.redactionFailed(
                     "JSON nesting depth exceeded maximum redaction limit (" + MAX_DEPTH + ")", null);
@@ -128,14 +141,23 @@ public class PiiRedactor {
                 String rawKey = entry.getKey();
                 JsonNode rawVal = entry.getValue();
 
-                boolean sensitiveField = isSensitiveFieldName(rawKey);
+                boolean sensitiveField = isSensitiveFieldName(rawKey)
+                        || (depth == 0 && redactRootData && "data".equals(rawKey));
                 String safeKey = applyPatterns(rawKey, counter);
+                String targetKey = safeKey;
+                if (result.has(targetKey)) {
+                    int suffix = 2;
+                    while (result.has(safeKey + "_" + suffix)) {
+                        suffix++;
+                    }
+                    targetKey = safeKey + "_" + suffix;
+                }
 
                 if (sensitiveField && rawVal != null && !rawVal.isNull()) {
-                    result.set(safeKey, StringNode.valueOf(mask));
+                    result.set(targetKey, StringNode.valueOf(mask));
                     counter.count++;
                 } else {
-                    result.set(safeKey, walk(rawVal, depth + 1, counter));
+                    result.set(targetKey, walk(rawVal, depth + 1, counter, false));
                 }
             }
             return result;
@@ -143,7 +165,7 @@ public class PiiRedactor {
         if (node instanceof ArrayNode arrayNode) {
             ArrayNode result = JsonNodeFactory.instance.arrayNode();
             for (JsonNode element : arrayNode) {
-                result.add(walk(element, depth + 1, counter));
+                result.add(walk(element, depth + 1, counter, false));
             }
             return result;
         }
@@ -155,7 +177,7 @@ public class PiiRedactor {
         return node;
     }
 
-    private boolean isSensitiveFieldName(String fieldName) {
+    boolean isSensitiveFieldName(String fieldName) {
         if (fieldName == null || fieldName.isEmpty()) {
             return false;
         }
@@ -188,11 +210,15 @@ public class PiiRedactor {
                 flushSegment(current, segments);
                 continue;
             }
-            if (!current.isEmpty() && Character.isUpperCase(ch)) {
+            if (!current.isEmpty()) {
                 char prev = fieldName.charAt(i - 1);
-                boolean prevLowerOrDigit = Character.isLowerCase(prev) || Character.isDigit(prev);
-                boolean nextIsLower = (i + 1 < len) && Character.isLowerCase(fieldName.charAt(i + 1));
-                if (prevLowerOrDigit || (Character.isUpperCase(prev) && nextIsLower)) {
+                boolean letterDigitBoundary = Character.isLetter(prev) != Character.isLetter(ch);
+                boolean camelBoundary = Character.isUpperCase(ch) && (
+                        Character.isLowerCase(prev)
+                                || (Character.isUpperCase(prev) && (i + 1 < len)
+                                && Character.isLowerCase(fieldName.charAt(i + 1)))
+                );
+                if (letterDigitBoundary || camelBoundary) {
                     flushSegment(current, segments);
                 }
             }
@@ -229,7 +255,8 @@ public class PiiRedactor {
         for (int i = 0; i <= limit; i++) {
             boolean allMatch = true;
             for (int j = 0; j < needleSize; j++) {
-                if (!haystack.get(i + j).equals(needle.get(j))) {
+                boolean allowPlural = (j == needleSize - 1);
+                if (!segmentMatches(haystack.get(i + j), needle.get(j), allowPlural)) {
                     allMatch = false;
                     break;
                 }
@@ -239,6 +266,23 @@ public class PiiRedactor {
             }
         }
         return false;
+    }
+
+    private static boolean segmentMatches(String candidate, String target, boolean allowPlural) {
+        if (candidate.equals(target)) {
+            return true;
+        }
+        if (!allowPlural || target.length() < 3) {
+            return false;
+        }
+        if (target.endsWith("s") || target.endsWith("x") || target.endsWith("ch") || target.endsWith("sh")) {
+            return candidate.length() == target.length() + 2
+                    && candidate.startsWith(target)
+                    && candidate.endsWith("es");
+        }
+        return candidate.length() == target.length() + 1
+                && candidate.startsWith(target)
+                && candidate.endsWith("s");
     }
 
     private String applyPatterns(String input, RedactionCounter counter) {

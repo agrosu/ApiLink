@@ -138,6 +138,9 @@ public class SharedHttpClientConfig {
         for (Map.Entry<String, ApiLinkProperties.ServiceConfig> entry : properties.services().entrySet()) {
             String serviceId = entry.getKey();
             ApiLinkProperties.ServiceConfig service = entry.getValue();
+            if (service == null) {
+                continue;
+            }
 
             int openApiConnectMs = service.effectiveConnectTimeoutMs(properties.defaults());
             int openApiReadMs = service.effectiveReadTimeoutMs(properties.defaults());
@@ -190,6 +193,9 @@ public class SharedHttpClientConfig {
     private static Map<String, ConnectionConfig> buildPerHostConnectConfigs(ApiLinkProperties properties) {
         Map<String, Integer> minConnectMsByHost = new HashMap<>();
         for (ApiLinkProperties.ServiceConfig service : properties.services().values()) {
+            if (service == null) {
+                continue;
+            }
             int connectMs = service.effectiveConnectTimeoutMs(properties.defaults());
             for (String rawHost : service.allowedHosts()) {
                 if (rawHost == null || rawHost.isBlank()) {

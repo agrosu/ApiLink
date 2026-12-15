@@ -64,8 +64,8 @@ public final class OAuthEndpointRateLimitFilter extends OncePerRequestFilter {
             HttpServletResponse response,
             FilterChain filterChain
     ) throws ServletException, IOException {
-        String uri = request.getRequestURI();
-        if (!isProtectedPublicOAuthPath(uri)) {
+        String path = stripContextPath(request.getRequestURI(), request.getContextPath());
+        if (!isProtectedPublicOAuthPath(path)) {
             filterChain.doFilter(request, response);
             return;
         }
@@ -105,6 +105,18 @@ public final class OAuthEndpointRateLimitFilter extends OncePerRequestFilter {
                 .refillGreedy(requestsPerMinute, Duration.ofMinutes(1))
                 .build();
         return Bucket.builder().addLimit(limit).build();
+    }
+
+    static String stripContextPath(String requestUri, String contextPath) {
+        if (requestUri == null) {
+            return null;
+        }
+        if (contextPath != null && !contextPath.isEmpty() && !"/".equals(contextPath)
+                && requestUri.startsWith(contextPath)) {
+            String stripped = requestUri.substring(contextPath.length());
+            return stripped.isEmpty() ? "/" : stripped;
+        }
+        return requestUri;
     }
 
     static boolean isProtectedPublicOAuthPath(String uri) {

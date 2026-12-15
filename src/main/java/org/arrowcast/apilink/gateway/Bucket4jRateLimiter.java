@@ -51,10 +51,12 @@ public class Bucket4jRateLimiter implements RateLimiter {
             throw new IllegalArgumentException("maxBuckets must be > 0");
         }
         this.readBuckets = Caffeine.newBuilder()
+                .ticker(timeMeter::currentTimeNanos)
                 .maximumSize(maxBuckets)
                 .expireAfterAccess(BUCKET_EXPIRE_AFTER_ACCESS)
                 .build();
         this.writeBuckets = Caffeine.newBuilder()
+                .ticker(timeMeter::currentTimeNanos)
                 .maximumSize(maxBuckets)
                 .expireAfterAccess(BUCKET_EXPIRE_AFTER_ACCESS)
                 .build();

@@ -3,6 +3,7 @@ package org.arrowcast.apilink.oauth;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -130,10 +131,14 @@ public class AesGcmKeyRingTokenCipher implements TokenCipher {
                 continue;
             }
             byte[] raw = Base64.getDecoder().decode(base64.trim());
-            if (raw.length != KEY_LENGTH_BYTES) {
-                throw new IllegalArgumentException("Encryption key '" + keyId + "' must be exactly 32 bytes");
+            try {
+                if (raw.length != KEY_LENGTH_BYTES) {
+                    throw new IllegalArgumentException("Encryption key '" + keyId + "' must be exactly 32 bytes");
+                }
+                decoded.put(keyId, new SecretKeySpec(raw, "AES"));
+            } finally {
+                Arrays.fill(raw, (byte) 0);
             }
-            decoded.put(keyId, new SecretKeySpec(raw, "AES"));
         }
         return decoded;
     }

@@ -116,6 +116,14 @@ class OpenApiConnectorTest {
             respond(exchange, 200, "{\"accepted\":true}".getBytes(StandardCharsets.UTF_8));
         });
 
+        server.createContext("/head-large", exchange -> {
+            recordRequest(exchange);
+            exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
+            exchange.getResponseHeaders().set("Content-Length", "5000000");
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+
         server.start();
 
         String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
@@ -195,6 +203,8 @@ class OpenApiConnectorTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
+            "",
+            ".",
             "../admin",
             "a/b",
             "a%2fb",
@@ -207,7 +217,10 @@ class OpenApiConnectorTest {
             "a?k=v",
             "user@evil",
             "line1\r\nline2",
-            "null\0byte"
+            "null\0byte",
+            "tab\tchar",
+            "esc\u001bchar",
+            "del\u007fchar"
     })
     void rejectsPathTraversalAndInjectionDelimiters(String maliciousValue) {
         ToolCall pathCall = call("catalog__getCategory", Map.of(
@@ -280,6 +293,8 @@ class OpenApiConnectorTest {
             "authorization",
             "Host",
             "Cookie",
+            "Forwarded",
+            "forwarded",
             "Transfer-Encoding",
             "Content-Length",
             "Connection",
@@ -303,18 +318,64 @@ class OpenApiConnectorTest {
         assertThat(requestCount.get()).isZero();
     }
 
-    @Test
-    void rejectsCrLfInCustomHeaderValues() {
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "tenant\r\nX-Evil: 1",
+            "tenant\0null",
+            "tenant\u001besc",
+            "tenant\u007fdel"
+    })
+    void rejectsCrLfAndControlCharsInCustomHeaderValues(String badHeaderValue) {
         ToolCall call = call("catalog__getCategory", Map.of(
                 "path", Map.of("categoryId", "cat-1"),
                 "query", Map.of("includeArchived", false),
-                "headers", Map.of("X-Tenant-Hint", "tenant\r\nX-Evil: 1")
+                "headers", Map.of("X-Tenant-Hint", badHeaderValue)
         ));
 
         assertThatThrownBy(() -> connector.execute(call, STATIC_CREDENTIAL))
                 .isInstanceOf(ApiLinkException.class)
                 .satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
                         .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
+        assertThat(requestCount.get()).isZero();
+    }
+
+    @Test
+    void headRequestWithLargeContentLengthDoesNotFailWithResponseTooLarge() {
+        String validBase = "http://127.0.0.1:" + server.getAddress().getPort();
+        SharedHttpClientConfig.ServiceRestClients clients =
+                SharedHttpClientConfig.buildServiceRestClients(
+                        oauthHttpClient, openApiHttpClient, buildProperties(validBase), true);
+        OpenApiOperationSpec headOp = new OpenApiOperationSpec(
+                "catalog__headLarge", "catalog", "Head large resource", "HEAD", "/head-large",
+                org.arrowcast.apilink.spi.ActionType.READ, List.of(), null, false, Map.of());
+        OpenApiConnector headConnector = new OpenApiConnector(
+                buildProperties(validBase), Map.of("catalog__headLarge", headOp), clients,
+                new BoundedStreamReader(), new ObjectMapper(), FIXED_CLOCK);
+
+        ToolExecutionOutput out = headConnector.execute(call("catalog__headLarge", Map.of()), STATIC_CREDENTIAL);
+        assertThat(out.statusCode()).isEqualTo(200);
+        assertThat(out.rawBodyBytes()).isEmpty();
+        assertThat(lastMethod.get()).isEqualTo("HEAD");
+    }
+
+    @Test
+    void validatesFormUrlEncodedBodyAndRejectsNestedObjectsInValidateCallInputs() {
+        ToolCall nestedObjCall = call("catalog__submitForm", Map.of(
+                "body", Map.of("code", Map.of("nested", "bad"))
+        ));
+        assertThatThrownBy(() -> connector.validateCallInputs(nestedObjCall))
+                .isInstanceOf(ApiLinkException.class)
+                .satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
+                        .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
+
+        ToolCall nestedListCall = call("catalog__submitForm", Map.of(
+                "body", Map.of("tags", List.of(Map.of("k", "v")))
+        ));
+        assertThatThrownBy(() -> connector.validateCallInputs(nestedListCall))
+                .isInstanceOf(ApiLinkException.class)
+                .satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
+                        .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
+
         assertThat(requestCount.get()).isZero();
     }
 
@@ -337,6 +398,55 @@ class OpenApiConnectorTest {
         assertThat(dateOut.statusCode()).isEqualTo(429);
         assertThat(dateOut.upstreamRequestId()).isEqualTo("corr-date-429");
         assertThat(dateOut.retryAfterSeconds()).hasValue(90L);
+    }
+
+    @Test
+    void rejectsQueryOrFragmentInBaseUrlAndWrapsMalformedUriAsInvalidArguments() throws Exception {
+        String validBase = "http://127.0.0.1:" + server.getAddress().getPort();
+        SharedHttpClientConfig.ServiceRestClients clients =
+                SharedHttpClientConfig.buildServiceRestClients(
+                        oauthHttpClient, openApiHttpClient, buildProperties(validBase), true);
+        OpenApiCatalogLoader loader = new OpenApiCatalogLoader(
+                buildProperties(validBase), new DefaultResourceLoader());
+        Map<String, OpenApiOperationSpec> catalog = loader.loadAll();
+
+        // 1. Base URL with query or fragment fails closed with ApiLinkException(INVALID_ARGUMENTS)
+        for (String badBase : List.of(validBase + "?tenant=1", validBase + "#frag", "http://bad host")) {
+            OpenApiConnector badConnector = new OpenApiConnector(
+                    buildProperties(badBase), catalog, clients, new BoundedStreamReader(),
+                    new ObjectMapper(), FIXED_CLOCK);
+            ToolCall call = call("catalog__getCategory", Map.of(
+                    "path", Map.of("categoryId", "cat-1"),
+                    "query", Map.of("includeArchived", false)
+            ));
+            assertThatThrownBy(() -> badConnector.validateCallInputs(call))
+                    .isInstanceOf(ApiLinkException.class)
+                    .satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
+                            .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
+        }
+
+        // 2. Leading/trailing whitespace in base-url is trimmed cleanly
+        OpenApiConnector paddedBaseConnector = new OpenApiConnector(
+                buildProperties("  " + validBase + "  "), catalog, clients, new BoundedStreamReader(),
+                new ObjectMapper(), FIXED_CLOCK);
+        ToolCall validCall = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "cat-1"),
+                "query", Map.of("includeArchived", false)
+        ));
+        assertThat(paddedBaseConnector.execute(validCall, STATIC_CREDENTIAL).statusCode()).isEqualTo(200);
+
+        // 3. Unencoded whitespace in pathTemplate wraps URI.create failure as ApiLinkException(INVALID_ARGUMENTS)
+        OpenApiOperationSpec badPathOp = new OpenApiOperationSpec(
+                "catalog__badTemplate", "catalog", "Bad", "GET", "/bad path/{id}",
+                org.arrowcast.apilink.spi.ActionType.READ, List.of(), null, false, Map.of());
+        OpenApiConnector badPathConnector = new OpenApiConnector(
+                buildProperties(validBase), Map.of("catalog__badTemplate", badPathOp), clients,
+                new BoundedStreamReader(), new ObjectMapper(), FIXED_CLOCK);
+        assertThatThrownBy(() -> badPathConnector.validateCallInputs(
+                call("catalog__badTemplate", Map.of("path", Map.of("id", "ok")))))
+                .isInstanceOf(ApiLinkException.class)
+                .satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
+                        .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
     }
 
     @Test

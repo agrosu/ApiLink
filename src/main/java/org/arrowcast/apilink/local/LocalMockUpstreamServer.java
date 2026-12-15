@@ -3,12 +3,14 @@ package org.arrowcast.apilink.local;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -38,10 +40,13 @@ public class LocalMockUpstreamServer implements SmartLifecycle {
     private static final Logger log = LoggerFactory.getLogger(LocalMockUpstreamServer.class);
 
     private final ApiLinkProperties properties;
+    private final Object lifecycleLock = new Object();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicInteger tokenSequence = new AtomicInteger();
     private final AtomicInteger noteSequence = new AtomicInteger();
+    private final AtomicInteger threadSequence = new AtomicInteger();
     private volatile HttpServer server;
+    private volatile ExecutorService executor;
 
     public LocalMockUpstreamServer(ApiLinkProperties properties) {
         this.properties = Objects.requireNonNull(properties, "properties must not be null");
@@ -49,30 +54,57 @@ public class LocalMockUpstreamServer implements SmartLifecycle {
 
     @Override
     public void start() {
-        if (!shouldBindLocalPort() || !running.compareAndSet(false, true)) {
-            return;
-        }
-        try {
-            HttpServer httpServer = HttpServer.create(new InetSocketAddress(LOCAL_HOST, LOCAL_PORT), 0);
-            httpServer.setExecutor(Executors.newFixedThreadPool(4));
-            registerRoutes(httpServer);
-            httpServer.start();
-            this.server = httpServer;
-            log.info("Started local mock OAuth 2.0 + OpenAPI commerce server on http://{}:{}", LOCAL_HOST, LOCAL_PORT);
-        } catch (IOException ex) {
-            running.set(false);
-            throw new IllegalStateException("Failed to start LocalMockUpstreamServer on " + TARGET_AUTHORITY, ex);
+        synchronized (lifecycleLock) {
+            if (!shouldBindLocalPort() || running.get()) {
+                return;
+            }
+            HttpServer httpServer = null;
+            ExecutorService pool = null;
+            try {
+                httpServer = HttpServer.create(new InetSocketAddress(LOCAL_HOST, LOCAL_PORT), 0);
+                pool = Executors.newFixedThreadPool(4, runnable -> {
+                    Thread thread = new Thread(runnable, "apilink-local-mock-" + threadSequence.incrementAndGet());
+                    thread.setDaemon(true);
+                    return thread;
+                });
+                httpServer.setExecutor(pool);
+                registerRoutes(httpServer);
+                httpServer.start();
+                this.server = httpServer;
+                this.executor = pool;
+                running.set(true);
+                log.info("Started local mock OAuth 2.0 + OpenAPI commerce server on http://{}:{}", LOCAL_HOST, LOCAL_PORT);
+            } catch (IOException | RuntimeException ex) {
+                if (httpServer != null) {
+                    httpServer.stop(0);
+                }
+                if (pool != null) {
+                    pool.shutdownNow();
+                }
+                this.server = null;
+                this.executor = null;
+                running.set(false);
+                throw new IllegalStateException("Failed to start LocalMockUpstreamServer on " + TARGET_AUTHORITY, ex);
+            }
         }
     }
 
     @Override
     public void stop() {
-        if (running.compareAndSet(true, false)) {
-            HttpServer current = this.server;
+        synchronized (lifecycleLock) {
+            if (!running.compareAndSet(true, false)) {
+                return;
+            }
+            HttpServer currentServer = this.server;
+            ExecutorService currentExecutor = this.executor;
             this.server = null;
-            if (current != null) {
-                current.stop(0);
+            this.executor = null;
+            if (currentServer != null) {
+                currentServer.stop(0);
                 log.info("Stopped local mock OAuth 2.0 + OpenAPI commerce server");
+            }
+            if (currentExecutor != null) {
+                currentExecutor.shutdownNow();
             }
         }
     }
@@ -96,7 +128,15 @@ public class LocalMockUpstreamServer implements SmartLifecycle {
     }
 
     private static boolean containsTarget(String url) {
-        return url != null && url.contains(TARGET_AUTHORITY);
+        if (url == null || url.isBlank()) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(url.trim());
+            return LOCAL_HOST.equals(uri.getHost()) && uri.getPort() == LOCAL_PORT;
+        } catch (IllegalArgumentException ex) {
+            return false;
+        }
     }
 
     private void registerRoutes(HttpServer httpServer) {
@@ -109,13 +149,28 @@ public class LocalMockUpstreamServer implements SmartLifecycle {
         Map<String, String> query = parseQuery(exchange.getRequestURI().getRawQuery());
         String redirectUri = query.get("redirect_uri");
         String state = query.get("state");
-        if (redirectUri == null || redirectUri.isBlank() || state == null || state.isBlank()) {
+        if (redirectUri == null || redirectUri.isBlank() || state == null || state.isBlank()
+                || redirectUri.indexOf('\r') >= 0 || redirectUri.indexOf('\n') >= 0) {
             sendJson(exchange, 400, "{\"error\":\"invalid_request\"}");
             return;
         }
+        URI parsedRedirect;
+        try {
+            parsedRedirect = URI.create(redirectUri.trim());
+        } catch (IllegalArgumentException ex) {
+            sendJson(exchange, 400, "{\"error\":\"invalid_redirect_uri\"}");
+            return;
+        }
+        String scheme = parsedRedirect.getScheme();
+        if ((!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+                || parsedRedirect.getHost() == null || parsedRedirect.getHost().isBlank()
+                || parsedRedirect.getRawFragment() != null) {
+            sendJson(exchange, 400, "{\"error\":\"invalid_redirect_uri\"}");
+            return;
+        }
         String code = "local-auth-code-" + tokenSequence.incrementAndGet();
-        String sep = redirectUri.contains("?") ? "&" : "?";
-        String location = redirectUri + sep
+        String sep = parsedRedirect.getRawQuery() != null ? "&" : "?";
+        String location = parsedRedirect + sep
                 + "code=" + URLEncoder.encode(code, StandardCharsets.UTF_8)
                 + "&state=" + URLEncoder.encode(state, StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Location", location);

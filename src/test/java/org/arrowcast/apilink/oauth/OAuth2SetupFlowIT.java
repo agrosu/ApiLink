@@ -115,6 +115,9 @@ class OAuth2SetupFlowIT {
     JdbcTokenVault tokenVault;
 
     @Autowired
+    OAuth2TokenCoordinator tokenCoordinator;
+
+    @Autowired
     org.arrowcast.apilink.spi.TokenCipher tokenCipher;
 
     @Autowired
@@ -343,7 +346,7 @@ class OAuth2SetupFlowIT {
 
         OAuthTokenRecord rotated = tokenVault.findToken(OwnerServiceKey.forDefaultOwner("shop")).orElseThrow();
         assertThat(rotated.keyId()).isEqualTo("v2");
-        assertThat(rotated.version()).isEqualTo(1L);
+        assertThat(rotated.version()).isEqualTo(0L);
 
         // Verify decryption succeeds using ONLY v2 (proving v1 can be retired safely)
         AesGcmKeyRingTokenCipher v2OnlyCipher = new AesGcmKeyRingTokenCipher(
@@ -375,6 +378,100 @@ class OAuth2SetupFlowIT {
         assertThat(secondBody.get("rotatedCount").intValue()).isZero();
         assertThat(secondBody.get("skippedCount").intValue()).isZero();
         assertThat(secondBody.get("failedCount").intValue()).isZero();
+
+        // Force-refresh after key-only rotation must still run because semantic version stayed 0
+        mockUpstream.setTokenDelayMs(0);
+        mockUpstream.setRefreshMode(MockUpstreamServer.RefreshMode.ROTATE_REFRESH);
+        org.arrowcast.apilink.spi.CredentialProvider.ResolvedCredential forced =
+                tokenCoordinator.forceRefreshIfVersionMatches(OwnerServiceKey.forDefaultOwner("shop"), 0L);
+        assertThat(forced.headerValue()).startsWith("Bearer access-refreshed-");
+        assertThat(forced.tokenVersion()).hasValue(1L);
+        assertThat(mockUpstream.refreshCalls()).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentCrossReplicaKeyRotationDoesNotCauseRefreshCasConflictOrLoseRotatedRefreshToken() throws Exception {
+        OwnerServiceKey shopKey = OwnerServiceKey.forDefaultOwner("shop");
+        org.arrowcast.apilink.spi.TokenCipher.EncryptedPayload encAccess = tokenCipher.encrypt(
+                "v1",
+                "expired-access-v0".getBytes(StandardCharsets.UTF_8),
+                AesGcmKeyRingTokenCipher.accessTokenAad("default", "shop")
+        );
+        org.arrowcast.apilink.spi.TokenCipher.EncryptedPayload encRefresh = tokenCipher.encrypt(
+                "v1",
+                "single-use-refresh-v0".getBytes(StandardCharsets.UTF_8),
+                AesGcmKeyRingTokenCipher.refreshTokenAad("default", "shop")
+        );
+        tokenVault.upsertInitialToken(new OAuthTokenRecord(
+                "default",
+                "shop",
+                OAuthTokenRecord.Status.ACTIVE,
+                "v1",
+                encAccess.iv(),
+                encAccess.ciphertext(),
+                encRefresh.iv(),
+                encRefresh.ciphertext(),
+                "Bearer",
+                "orders.read",
+                java.time.Instant.now().minusSeconds(30),
+                java.time.Instant.now().plusSeconds(86400),
+                null,
+                0L,
+                java.time.Instant.now()
+        ));
+
+        mockUpstream.setTokenDelayMs(350);
+        mockUpstream.setRefreshMode(MockUpstreamServer.RefreshMode.ROTATE_REFRESH);
+
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            java.util.concurrent.Future<org.arrowcast.apilink.spi.CredentialProvider.ResolvedCredential> inFlight =
+                    pool.submit(() -> tokenCoordinator.resolve(shopKey));
+            // Let refresh complete Tx 1 (reading version 0, key v1) and enter slow IdP HTTP call
+            Thread.sleep(100);
+
+            // Simulate a peer replica running key-only rotation (v1 -> v2) directly against Postgres while HTTP is in flight
+            OAuthTokenRecord snapshot = tokenVault.findToken(shopKey).orElseThrow();
+            org.arrowcast.apilink.spi.TokenCipher.EncryptedPayload reencAccess = tokenCipher.encrypt(
+                    "v2",
+                    "expired-access-v0".getBytes(StandardCharsets.UTF_8),
+                    AesGcmKeyRingTokenCipher.accessTokenAad("default", "shop")
+            );
+            org.arrowcast.apilink.spi.TokenCipher.EncryptedPayload reencRefresh = tokenCipher.encrypt(
+                    "v2",
+                    "single-use-refresh-v0".getBytes(StandardCharsets.UTF_8),
+                    AesGcmKeyRingTokenCipher.refreshTokenAad("default", "shop")
+            );
+            boolean rotated = tokenVault.reencryptToken(new OAuthTokenRecord(
+                    snapshot.ownerId(), snapshot.serviceId(), snapshot.status(), "v2",
+                    reencAccess.iv(), reencAccess.ciphertext(), reencRefresh.iv(), reencRefresh.ciphertext(),
+                    snapshot.tokenType(), snapshot.scopes(), snapshot.accessTokenExpiresAt(),
+                    snapshot.refreshTokenExpiresAt(), snapshot.lastErrorCode(), snapshot.version(),
+                    java.time.Instant.now()
+            ), 0L, "v1");
+            assertThat(rotated).isTrue();
+            assertThat(tokenVault.findToken(shopKey).orElseThrow().version()).isEqualTo(0L);
+
+            // In-flight refresh must succeed its Tx 2 CAS (version 0 -> 1) and persist the newly rotated refresh token
+            org.arrowcast.apilink.spi.CredentialProvider.ResolvedCredential resolved =
+                    inFlight.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(resolved.headerValue()).startsWith("Bearer access-refreshed-");
+            assertThat(resolved.tokenVersion()).hasValue(1L);
+
+            OAuthTokenRecord persisted = tokenVault.findToken(shopKey).orElseThrow();
+            assertThat(persisted.version()).isEqualTo(1L);
+            assertThat(persisted.keyId()).isEqualTo("v2");
+            String persistedRefresh = new String(
+                    tokenCipher.decrypt(
+                            persisted.keyId(), persisted.refreshTokenIv(), persisted.refreshTokenCt(),
+                            AesGcmKeyRingTokenCipher.refreshTokenAad("default", "shop")),
+                    StandardCharsets.UTF_8
+            );
+            assertThat(persistedRefresh).startsWith("refresh-rotated-");
+        } finally {
+            mockUpstream.setTokenDelayMs(0);
+            pool.shutdownNow();
+        }
     }
 
     @Test

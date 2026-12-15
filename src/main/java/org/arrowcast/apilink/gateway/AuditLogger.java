@@ -308,7 +308,16 @@ public class AuditLogger {
         if (value == null || value.isEmpty()) {
             return "";
         }
-        String cleaned = value.replace('\r', ' ').replace('\n', ' ').trim();
+        StringBuilder sb = new StringBuilder(Math.min(value.length(), MAX_SANITIZED_LENGTH));
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (Character.isISOControl(ch) || ch == '\u2028' || ch == '\u2029') {
+                sb.append(' ');
+            } else {
+                sb.append(ch);
+            }
+        }
+        String cleaned = sb.toString().trim();
         if (cleaned.length() > MAX_SANITIZED_LENGTH) {
             return cleaned.substring(0, MAX_SANITIZED_LENGTH);
         }
