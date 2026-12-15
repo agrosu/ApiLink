@@ -1,6 +1,8 @@
 package org.arrowcast.apilink.connector.openapi;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -13,6 +15,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.arrowcast.apilink.config.ApiLinkProperties;
@@ -43,6 +46,7 @@ public class OpenApiCatalogLoader {
     private static final Logger log = LoggerFactory.getLogger(OpenApiCatalogLoader.class);
     private static final HexFormat HEX = HexFormat.of();
     private static final Pattern VALID_TOOL_NAME = Pattern.compile("^[a-zA-Z0-9_-]{1,64}$");
+    private static final Pattern PATH_PLACEHOLDER = Pattern.compile("\\{([^}]+)}");
     private static final Set<String> HTTP_METHODS = Set.of(
             "get", "head", "post", "put", "patch", "delete", "options", "trace", "connect"
     );
@@ -227,6 +231,8 @@ public class OpenApiCatalogLoader {
         List<OpenApiParameterSpec> mergedParams = mergeParameters(
                 toolName, pathLevelParams, opNode.get("parameters"), rootDoc, compactor);
 
+        validatePathTemplateParameters(serviceId, toolName, pathTemplate, mergedParams);
+
         RequestBodyCompiled body = compileRequestBody(serviceId, toolName, opNode.get("requestBody"), rootDoc, compactor);
 
         Map<String, Object> inputSchema = buildNestedInputSchema(mergedParams, body);
@@ -256,6 +262,39 @@ public class OpenApiCatalogLoader {
         collectParameters(toolName, pathLevelParams, rootDoc, compactor, byKey);
         collectParameters(toolName, opLevelParams, rootDoc, compactor, byKey);
         return List.copyOf(byKey.values());
+    }
+
+    private static void validatePathTemplateParameters(
+            String serviceId,
+            String toolName,
+            String pathTemplate,
+            List<OpenApiParameterSpec> mergedParams
+    ) {
+        Set<String> declaredPathParams = new LinkedHashSet<>();
+        for (OpenApiParameterSpec param : mergedParams) {
+            if ("path".equals(param.location())) {
+                declaredPathParams.add(param.name());
+            }
+        }
+        Matcher matcher = PATH_PLACEHOLDER.matcher(pathTemplate);
+        StringBuilder stripped = new StringBuilder();
+        while (matcher.find()) {
+            String placeholder = matcher.group(1);
+            if (!declaredPathParams.contains(placeholder)) {
+                throw new IllegalStateException(
+                        "Operation '" + toolName + "' in service '" + serviceId
+                                + "' declares path template '" + pathTemplate
+                                + "' with placeholder '{" + placeholder
+                                + "}' that has no matching 'in: path' parameter");
+            }
+            matcher.appendReplacement(stripped, "");
+        }
+        matcher.appendTail(stripped);
+        if (stripped.indexOf("{") >= 0 || stripped.indexOf("}") >= 0) {
+            throw new IllegalStateException(
+                    "Operation '" + toolName + "' in service '" + serviceId
+                            + "' has malformed braces in path template '" + pathTemplate + "'");
+        }
     }
 
     private void collectParameters(
@@ -292,7 +331,7 @@ public class OpenApiCatalogLoader {
                     ? compactor.compact(param.get("schema"), rootDoc, toolName, location + "." + name)
                     : Map.of("type", "string");
 
-            String dedupKey = location + ":" + name;
+            String dedupKey = location + ":" + ("header".equals(location) ? name.toLowerCase(Locale.ROOT) : name);
             target.put(dedupKey, new OpenApiParameterSpec(name, location, required, schema));
         }
     }
@@ -431,8 +470,8 @@ public class OpenApiCatalogLoader {
         }
 
         byte[] bytes;
-        try {
-            bytes = resource.getContentAsByteArray();
+        try (InputStream in = resource.getInputStream()) {
+            bytes = readBoundedSpecBytes(in, serviceId, specPath);
         } catch (IOException ex) {
             throw new IllegalStateException(
                     "Failed to read OpenAPI spec for service '" + serviceId + "': " + specPath, ex);
@@ -446,6 +485,23 @@ public class OpenApiCatalogLoader {
                             + "': expected=" + expectedSha256 + ", actual=" + actualSha256);
         }
         return bytes;
+    }
+
+    private static byte[] readBoundedSpecBytes(InputStream in, String serviceId, String specPath) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(8192);
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = in.read(buf)) != -1) {
+            if (read > MAX_SPEC_CODE_POINTS - total) {
+                throw new IllegalStateException(
+                        "OpenAPI spec for service '" + serviceId + "' ('" + specPath
+                                + "') exceeds maximum allowed size of " + MAX_SPEC_CODE_POINTS + " bytes");
+            }
+            total += read;
+            out.write(buf, 0, read);
+        }
+        return out.toByteArray();
     }
 
     private JsonNode parseOpenApiDocument(String serviceId, byte[] specBytes) {

@@ -1,7 +1,10 @@
 package org.arrowcast.apilink.connector.openapi;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -12,6 +15,7 @@ import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.web.util.UriUtils;
 import tools.jackson.databind.JsonNode;
 
 /**
@@ -38,6 +42,10 @@ public final class SelectiveSchemaCompactor {
             "exclusiveMinimum", "exclusiveMaximum",
             "minLength", "maxLength", "minItems", "maxItems",
             "uniqueItems", "multipleOf", "minProperties", "maxProperties"
+    );
+
+    private static final Set<String> NUMERIC_BOUND_KEYWORDS = Set.of(
+            "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"
     );
 
     private final int maxDescriptionChars;
@@ -111,25 +119,31 @@ public final class SelectiveSchemaCompactor {
             String toolName,
             String fieldPath
     ) {
-        if (depth >= MAX_DEPTH) {
-            return fallbackObject(schemaNode);
-        }
         if (schemaNode == null || !schemaNode.isObject()) {
             return Map.of("type", "object");
         }
-
+        // Always enforce local-only $ref invariant even at MAX_DEPTH so external $refs fail boot closed
         if (schemaNode.has("$ref")) {
             String ref = schemaNode.get("$ref").asString();
             validateLocalRef(ref);
-            if (!activeRefs.add(ref)) {
+            if (depth >= MAX_DEPTH || !activeRefs.add(ref)) {
                 return fallbackObject(schemaNode);
             }
             try {
                 JsonNode target = lookupJsonPointer(rootDoc, ref);
-                return compactInternal(target, rootDoc, depth + 1, activeRefs, toolName, fieldPath);
+                Map<String, Object> resolved = compactInternal(target, rootDoc, depth + 1, activeRefs, toolName, fieldPath);
+                if (schemaNode.has("description") && schemaNode.get("description").isString()) {
+                    Map<String, Object> withSiblingDesc = new LinkedHashMap<>(resolved);
+                    addDescriptionIfPresent(schemaNode, withSiblingDesc);
+                    return Collections.unmodifiableMap(withSiblingDesc);
+                }
+                return resolved;
             } finally {
                 activeRefs.remove(ref);
             }
+        }
+        if (depth >= MAX_DEPTH) {
+            return fallbackObject(schemaNode);
         }
 
         if (schemaNode.has("allOf") && schemaNode.get("allOf").isArray()) {
@@ -146,7 +160,7 @@ public final class SelectiveSchemaCompactor {
 
         Map<String, Object> out = new LinkedHashMap<>();
 
-        String resolvedType = normalizeType(schemaNode);
+        Object resolvedType = normalizeType(schemaNode);
         if (resolvedType != null) {
             out.put("type", resolvedType);
         } else if (schemaNode.has("properties")) {
@@ -174,16 +188,45 @@ public final class SelectiveSchemaCompactor {
         }
 
         for (String keyword : PASS_THROUGH_SCALAR_KEYWORDS) {
+            if (NUMERIC_BOUND_KEYWORDS.contains(keyword)) {
+                continue;
+            }
             if (schemaNode.has(keyword) && !schemaNode.get(keyword).isNull()) {
                 out.put(keyword, toPlainJavaValue(schemaNode.get(keyword)));
             }
         }
+        applyNumericBounds(schemaNode, out);
 
         if (schemaNode.has("default") && !schemaNode.get("default").isNull()
                 && schemaNode.get("default").isValueNode()) {
             out.put("default", toPlainJavaValue(schemaNode.get("default")));
         }
 
+        copyObjectConstraints(schemaNode, out, rootDoc, depth, activeRefs, toolName, fieldPath);
+
+        if (schemaNode.has("items")) {
+            JsonNode itemsNode = schemaNode.get("items");
+            if (itemsNode.isObject()) {
+                String itemPath = fieldPath.isEmpty() ? "[]" : fieldPath + "[]";
+                out.put("items", compactInternal(itemsNode, rootDoc, depth + 1, activeRefs, toolName, itemPath));
+            }
+        }
+
+        if (out.isEmpty()) {
+            out.put("type", "object");
+        }
+        return Collections.unmodifiableMap(out);
+    }
+
+    private void copyObjectConstraints(
+            JsonNode schemaNode,
+            Map<String, Object> out,
+            JsonNode rootDoc,
+            int depth,
+            Set<String> activeRefs,
+            String toolName,
+            String fieldPath
+    ) {
         if (schemaNode.has("properties") && schemaNode.get("properties").isObject()) {
             Map<String, Object> props = new LinkedHashMap<>();
             for (Map.Entry<String, JsonNode> entry : schemaNode.get("properties").properties()) {
@@ -206,14 +249,6 @@ public final class SelectiveSchemaCompactor {
             }
         }
 
-        if (schemaNode.has("items")) {
-            JsonNode itemsNode = schemaNode.get("items");
-            if (itemsNode.isObject()) {
-                String itemPath = fieldPath.isEmpty() ? "[]" : fieldPath + "[]";
-                out.put("items", compactInternal(itemsNode, rootDoc, depth + 1, activeRefs, toolName, itemPath));
-            }
-        }
-
         if (schemaNode.has("additionalProperties")) {
             JsonNode ap = schemaNode.get("additionalProperties");
             if (ap.isBoolean()) {
@@ -223,11 +258,6 @@ public final class SelectiveSchemaCompactor {
                         ap, rootDoc, depth + 1, activeRefs, toolName, fieldPath + ".*"));
             }
         }
-
-        if (out.isEmpty()) {
-            out.put("type", "object");
-        }
-        return Collections.unmodifiableMap(out);
     }
 
     private Map<String, Object> compactAllOf(
@@ -240,15 +270,19 @@ public final class SelectiveSchemaCompactor {
     ) {
         Map<String, Object> mergedProperties = new LinkedHashMap<>();
         Set<String> mergedRequired = new LinkedHashSet<>();
-        String resolvedType = null;
+        Object resolvedType = null;
+        String fallbackDescription = null;
         Map<String, Object> out = new LinkedHashMap<>();
 
         for (JsonNode member : schemaNode.get("allOf")) {
             Map<String, Object> compacted = compactInternal(
                     member, rootDoc, depth + 1, activeRefs, toolName, fieldPath);
             Object memberType = compacted.get("type");
-            if (memberType instanceof String s && resolvedType == null) {
-                resolvedType = s;
+            if (memberType != null && resolvedType == null) {
+                resolvedType = memberType;
+            }
+            if (fallbackDescription == null && compacted.get("description") instanceof String desc && !desc.isEmpty()) {
+                fallbackDescription = desc;
             }
             Object memberProps = compacted.get("properties");
             if (memberProps instanceof Map<?, ?> propMap) {
@@ -267,6 +301,17 @@ public final class SelectiveSchemaCompactor {
                     out.put(keyword, compacted.get(keyword));
                 }
             }
+            for (String preservedKey : List.of("enum", "const", "items", "default", "oneOf", "anyOf", "discriminator")) {
+                if (compacted.containsKey(preservedKey) && !out.containsKey(preservedKey)) {
+                    out.put(preservedKey, compacted.get(preservedKey));
+                }
+            }
+            if (compacted.containsKey("additionalProperties")) {
+                Object memberAp = compacted.get("additionalProperties");
+                if (Boolean.FALSE.equals(memberAp) || !out.containsKey("additionalProperties")) {
+                    out.put("additionalProperties", memberAp);
+                }
+            }
         }
 
         if (schemaNode.has("properties") && schemaNode.get("properties").isObject()) {
@@ -278,14 +323,59 @@ public final class SelectiveSchemaCompactor {
         }
         if (schemaNode.has("required") && schemaNode.get("required").isArray()) {
             for (JsonNode req : schemaNode.get("required")) {
-                if (req.isString()) {
+                if (req.isString() && !req.asString().isBlank()) {
                     mergedRequired.add(req.asString());
                 }
             }
         }
+        if (schemaNode.has("enum") && schemaNode.get("enum").isArray()) {
+            List<Object> enumValues = new ArrayList<>();
+            for (JsonNode item : schemaNode.get("enum")) {
+                if (!item.isNull()) {
+                    enumValues.add(toPlainJavaValue(item));
+                }
+            }
+            if (!enumValues.isEmpty()) {
+                out.put("enum", Collections.unmodifiableList(enumValues));
+            }
+        }
+        if (schemaNode.has("const") && !schemaNode.get("const").isNull()) {
+            out.put("const", toPlainJavaValue(schemaNode.get("const")));
+        }
+        if (schemaNode.has("default") && !schemaNode.get("default").isNull()
+                && schemaNode.get("default").isValueNode()) {
+            out.put("default", toPlainJavaValue(schemaNode.get("default")));
+        }
+        if (schemaNode.has("items") && schemaNode.get("items").isObject()) {
+            String itemPath = fieldPath.isEmpty() ? "[]" : fieldPath + "[]";
+            out.put("items", compactInternal(schemaNode.get("items"), rootDoc, depth + 1, activeRefs, toolName, itemPath));
+        }
+        if (schemaNode.has("additionalProperties")) {
+            JsonNode ap = schemaNode.get("additionalProperties");
+            if (ap.isBoolean()) {
+                out.put("additionalProperties", ap.booleanValue());
+            } else if (ap.isObject()) {
+                out.put("additionalProperties", compactInternal(
+                        ap, rootDoc, depth + 1, activeRefs, toolName, fieldPath + ".*"));
+            }
+        }
 
-        out.put("type", !mergedProperties.isEmpty() ? "object" : (resolvedType != null ? resolvedType : "object"));
+        applyNumericBounds(schemaNode, out);
+
+        if (!mergedProperties.isEmpty()) {
+            out.put("type", "object");
+        } else if (resolvedType != null) {
+            out.put("type", resolvedType);
+        } else if (out.containsKey("items")) {
+            out.put("type", "array");
+        } else if (!out.containsKey("oneOf") && !out.containsKey("anyOf")
+                && !out.containsKey("enum") && !out.containsKey("const")) {
+            out.put("type", "object");
+        }
         addDescriptionIfPresent(schemaNode, out);
+        if (!out.containsKey("description") && fallbackDescription != null) {
+            out.put("description", fallbackDescription);
+        }
         if (!mergedProperties.isEmpty()) {
             out.put("properties", Collections.unmodifiableMap(mergedProperties));
         }
@@ -343,6 +433,10 @@ public final class SelectiveSchemaCompactor {
         }
 
         Map<String, Object> out = new LinkedHashMap<>();
+        Object parentType = normalizeType(parentNode);
+        if (parentType != null) {
+            out.put("type", parentType);
+        }
         out.put(unionKeyword, Collections.unmodifiableList(compactedBranches));
         addDescriptionIfPresent(parentNode, out);
         if (parentNode.has("discriminator") && parentNode.get("discriminator").isObject()) {
@@ -351,10 +445,11 @@ public final class SelectiveSchemaCompactor {
                 out.put("discriminator", Map.of("propertyName", propName.asString()));
             }
         }
+        copyObjectConstraints(parentNode, out, rootDoc, depth, activeRefs, toolName, fieldPath);
         return Collections.unmodifiableMap(out);
     }
 
-    private String normalizeType(JsonNode schemaNode) {
+    private Object normalizeType(JsonNode schemaNode) {
         if (!schemaNode.has("type") || schemaNode.get("type").isNull()) {
             return null;
         }
@@ -366,22 +461,58 @@ public final class SelectiveSchemaCompactor {
             List<String> nonNullTypes = new ArrayList<>();
             for (JsonNode element : typeNode) {
                 if (element.isString() && !"null".equals(element.asString())) {
-                    nonNullTypes.add(element.asString());
+                    String typeName = element.asString();
+                    if (!nonNullTypes.contains(typeName)) {
+                        nonNullTypes.add(typeName);
+                    }
                 }
+            }
+            if (nonNullTypes.isEmpty()) {
+                return "object";
             }
             if (nonNullTypes.size() == 1) {
                 return nonNullTypes.getFirst();
             }
-            return "object";
+            return List.copyOf(nonNullTypes);
         }
         return null;
     }
 
     private Map<String, Object> fallbackObject(JsonNode schemaNode) {
+        rejectExternalRefsInSubtree(schemaNode);
         Map<String, Object> fallback = new LinkedHashMap<>();
         fallback.put("type", "object");
         addDescriptionIfPresent(schemaNode, fallback);
         return Collections.unmodifiableMap(fallback);
+    }
+
+    private static void rejectExternalRefsInSubtree(JsonNode root) {
+        if (root == null || root.isMissingNode() || root.isNull()) {
+            return;
+        }
+        Deque<JsonNode> stack = new ArrayDeque<>();
+        stack.push(root);
+        while (!stack.isEmpty()) {
+            JsonNode current = stack.pop();
+            if (current.isObject()) {
+                JsonNode refNode = current.get("$ref");
+                if (refNode != null && refNode.isString()) {
+                    validateLocalRef(refNode.asString());
+                }
+                for (Map.Entry<String, JsonNode> entry : current.properties()) {
+                    JsonNode child = entry.getValue();
+                    if (child != null && (child.isObject() || child.isArray())) {
+                        stack.push(child);
+                    }
+                }
+            } else if (current.isArray()) {
+                for (JsonNode element : current) {
+                    if (element != null && (element.isObject() || element.isArray())) {
+                        stack.push(element);
+                    }
+                }
+            }
+        }
     }
 
     private void addDescriptionIfPresent(JsonNode schemaNode, Map<String, Object> target) {
@@ -414,11 +545,26 @@ public final class SelectiveSchemaCompactor {
         String[] segments = pointerPath.split("/", -1);
         JsonNode current = rootDoc;
         for (int i = 1; i < segments.length; i++) {
-            String unescaped = segments[i].replace("~1", "/").replace("~0", "~");
+            String decodedSegment;
+            try {
+                decodedSegment = UriUtils.decode(segments[i], StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException ex) {
+                throw new IllegalStateException("Malformed percent-encoding in OpenAPI $ref pointer: " + ref, ex);
+            }
+            String unescaped = decodedSegment.replace("~1", "/").replace("~0", "~");
             if (current == null || current.isMissingNode()) {
                 break;
             }
-            current = current.path(unescaped);
+            if (current.isArray()) {
+                try {
+                    int idx = Integer.parseInt(unescaped);
+                    current = idx >= 0 && idx < current.size() ? current.get(idx) : null;
+                } catch (NumberFormatException ex) {
+                    current = null;
+                }
+            } else {
+                current = current.path(unescaped);
+            }
         }
         if (current == null || current.isMissingNode() || current.isNull()) {
             throw new IllegalStateException("Unresolvable local OpenAPI $ref pointer: " + ref);
@@ -426,7 +572,53 @@ public final class SelectiveSchemaCompactor {
         return current;
     }
 
+    private static void applyNumericBounds(JsonNode schemaNode, Map<String, Object> out) {
+        applyNumericBound(schemaNode, "minimum", "exclusiveMinimum", out);
+        applyNumericBound(schemaNode, "maximum", "exclusiveMaximum", out);
+    }
+
+    private static void applyNumericBound(
+            JsonNode schemaNode,
+            String inclusiveKeyword,
+            String exclusiveKeyword,
+            Map<String, Object> out
+    ) {
+        JsonNode inclusiveNode = schemaNode.get(inclusiveKeyword);
+        JsonNode exclusiveNode = schemaNode.get(exclusiveKeyword);
+        boolean hasNumericInclusive = inclusiveNode != null && inclusiveNode.isNumber();
+
+        if (exclusiveNode != null && exclusiveNode.isBoolean()) {
+            // OAS 3.0 (Draft 4) boolean exclusiveMinimum/exclusiveMaximum -> Draft 2020-12 numeric form
+            if (exclusiveNode.booleanValue()) {
+                if (hasNumericInclusive) {
+                    out.remove(inclusiveKeyword);
+                    out.put(exclusiveKeyword, toPlainJavaValue(inclusiveNode));
+                } else if (out.containsKey(inclusiveKeyword)) {
+                    Object existing = out.remove(inclusiveKeyword);
+                    out.put(exclusiveKeyword, existing);
+                }
+            } else if (hasNumericInclusive) {
+                out.put(inclusiveKeyword, toPlainJavaValue(inclusiveNode));
+            }
+            return;
+        }
+
+        if (hasNumericInclusive) {
+            out.put(inclusiveKeyword, toPlainJavaValue(inclusiveNode));
+        }
+        if (exclusiveNode != null && exclusiveNode.isNumber()) {
+            out.put(exclusiveKeyword, toPlainJavaValue(exclusiveNode));
+        }
+    }
+
     private static Object toPlainJavaValue(JsonNode node) {
+        return toPlainJavaValue(node, 0);
+    }
+
+    private static Object toPlainJavaValue(JsonNode node, int depth) {
+        if (node == null || node.isNull() || node.isMissingNode()) {
+            return null;
+        }
         if (node.isString()) {
             return node.asString();
         }
@@ -434,10 +626,27 @@ public final class SelectiveSchemaCompactor {
             return node.booleanValue();
         }
         if (node.isIntegralNumber()) {
-            return node.longValue();
+            return node.canConvertToLong() ? node.longValue() : node.bigIntegerValue();
         }
         if (node.isFloatingPointNumber()) {
             return node.doubleValue();
+        }
+        if (depth >= MAX_DEPTH) {
+            return Map.of();
+        }
+        if (node.isArray()) {
+            List<Object> list = new ArrayList<>();
+            for (JsonNode element : node) {
+                list.add(toPlainJavaValue(element, depth + 1));
+            }
+            return Collections.unmodifiableList(list);
+        }
+        if (node.isObject()) {
+            Map<String, Object> map = new LinkedHashMap<>();
+            for (Map.Entry<String, JsonNode> entry : node.properties()) {
+                map.put(entry.getKey(), toPlainJavaValue(entry.getValue(), depth + 1));
+            }
+            return Collections.unmodifiableMap(map);
         }
         return node.asString();
     }

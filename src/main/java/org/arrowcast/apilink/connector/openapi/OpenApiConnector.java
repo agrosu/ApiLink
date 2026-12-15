@@ -51,6 +51,7 @@ public class OpenApiConnector {
             "authorization",
             "host",
             "cookie",
+            "forwarded",
             "transfer-encoding",
             "content-length",
             "connection",
@@ -143,6 +144,10 @@ public class OpenApiConnector {
 
         buildTargetUri(serviceConfig.baseUrl(), spec.pathTemplate(), pathParams, queryParams);
         validateAndExtractHeaders(headerParams, serviceConfig, null);
+        Object bodyArg = args.get("body");
+        if ("application/x-www-form-urlencoded".equals(spec.requestBodyContentType()) && bodyArg != null) {
+            toFormBody(bodyArg);
+        }
     }
 
     public ToolExecutionOutput execute(ToolCall call, CredentialProvider.ResolvedCredential credential) {
@@ -208,8 +213,9 @@ public class OpenApiConnector {
                     ? OptionalLong.of(OAuth2TokenClient.parseRetryAfterSeconds(retryAfterHeader, clock))
                     : OptionalLong.empty();
 
-            byte[] rawBody = boundedStreamReader.read(
-                    res.getBody(), responseHeaders.getContentLength(), maxReadBytes);
+            byte[] rawBody = ("HEAD".equals(spec.httpMethod()) || status == 204 || status == 304)
+                    ? new byte[0]
+                    : boundedStreamReader.read(res.getBody(), responseHeaders.getContentLength(), maxReadBytes);
             return new ToolExecutionOutput(status, rawBody, contentType, upstreamRequestId, retryAfterSeconds);
         });
     }
@@ -220,7 +226,23 @@ public class OpenApiConnector {
             Map<String, Object> pathParams,
             Map<String, Object> queryParams
     ) {
-        String normalizedBase = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+        if (baseUrl == null || baseUrl.isBlank()) {
+            throw ApiLinkException.invalidArguments("Service base-url must not be blank");
+        }
+        String trimmedBase = baseUrl.trim();
+        URI parsedBase;
+        try {
+            parsedBase = URI.create(trimmedBase);
+        } catch (IllegalArgumentException ex) {
+            throw ApiLinkException.invalidArguments("Invalid service base-url");
+        }
+        if (parsedBase.getRawQuery() != null || parsedBase.getRawFragment() != null) {
+            throw ApiLinkException.invalidArguments(
+                    "Service base-url must not contain query parameters or fragments");
+        }
+        String normalizedBase = trimmedBase.endsWith("/")
+                ? trimmedBase.substring(0, trimmedBase.length() - 1)
+                : trimmedBase;
         String normalizedTemplate = pathTemplate.startsWith("/") ? pathTemplate : "/" + pathTemplate;
 
         Matcher matcher = PATH_PLACEHOLDER.matcher(normalizedTemplate);
@@ -271,7 +293,11 @@ public class OpenApiConnector {
             }
         }
 
-        return URI.create(fullUrl.toString());
+        try {
+            return URI.create(fullUrl.toString());
+        } catch (IllegalArgumentException ex) {
+            throw ApiLinkException.invalidArguments("Resolved target URI is invalid");
+        }
     }
 
     private static Map<String, String> validateAndExtractHeaders(
@@ -305,8 +331,8 @@ public class OpenApiConnector {
                 throw ApiLinkException.invalidArguments("Forbidden outbound header: " + name);
             }
             String val = stringifyScalar(rawVal, "headers." + name);
-            if (val.indexOf('\r') >= 0 || val.indexOf('\n') >= 0) {
-                throw ApiLinkException.invalidArguments("Header value contains illegal CR/LF characters: " + name);
+            if (containsIllegalHeaderValueChar(val)) {
+                throw ApiLinkException.invalidArguments("Header value contains illegal control characters: " + name);
             }
             result.put(name, val);
         }
@@ -314,7 +340,11 @@ public class OpenApiConnector {
     }
 
     private static void validatePathSegment(String value, String fieldName) {
-        if (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0 || value.indexOf('\0') >= 0) {
+        if (value.isEmpty() || ".".equals(value)) {
+            throw ApiLinkException.invalidArguments(
+                    "Disallowed empty or dot path segment in " + fieldName);
+        }
+        if (containsAsciiControlChar(value)) {
             throw ApiLinkException.invalidArguments("Illegal control character in " + fieldName);
         }
         String lower = value.toLowerCase(Locale.ROOT);
@@ -331,6 +361,26 @@ public class OpenApiConnector {
             throw ApiLinkException.invalidArguments(
                     "Disallowed path delimiter or traversal sequence in " + fieldName);
         }
+    }
+
+    private static boolean containsIllegalHeaderValueChar(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if ((ch < 0x20 && ch != '\t') || ch == 0x7F) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsAsciiControlChar(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch <= 0x1F || ch == 0x7F) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void validateQueryValue(String value, String fieldName) {
@@ -392,11 +442,11 @@ public class OpenApiConnector {
             if (val instanceof List<?> list) {
                 for (Object item : list) {
                     if (item != null) {
-                        form.add(key, String.valueOf(item));
+                        form.add(key, stringifyScalar(item, "body." + key));
                     }
                 }
             } else {
-                form.add(key, String.valueOf(val));
+                form.add(key, stringifyScalar(val, "body." + key));
             }
         }
         return form;

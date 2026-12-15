@@ -185,10 +185,53 @@ class SharedHttpClientConfigTest {
                 .isInstanceOf(SsrfBlockedException.class);
         assertThatThrownBy(() -> interceptor.validateUri(URI.create("https://169.254.170.2/v2/credentials")))
                 .isInstanceOf(SsrfBlockedException.class);
+        assertThatThrownBy(() -> interceptor.validateUri(URI.create("https://127.1/admin")))
+                .isInstanceOf(SsrfBlockedException.class);
+        assertThatThrownBy(() -> interceptor.validateUri(URI.create("https://0177.0.0.1/admin")))
+                .isInstanceOf(SsrfBlockedException.class);
+        assertThatThrownBy(() -> interceptor.validateUri(URI.create("https://0x7f.0.0.1/admin")))
+                .isInstanceOf(SsrfBlockedException.class);
+        assertThatThrownBy(() -> interceptor.validateUri(URI.create("https://2130706433/admin")))
+                .isInstanceOf(SsrfBlockedException.class);
         assertThatThrownBy(() -> interceptor.validateUri(URI.create("https://user:pass@api.shop.example.com/v1/orders")))
                 .isInstanceOf(SsrfBlockedException.class);
         assertThatThrownBy(() -> interceptor.validateUri(URI.create("https://evil.example.com/v1/orders")))
                 .isInstanceOf(SsrfBlockedException.class);
+
+        assertThat(SsrfIpValidator.isRawIpLiteral("127.1")).isTrue();
+        assertThat(SsrfIpValidator.isRawIpLiteral("169.254.43518")).isTrue();
+        assertThat(SsrfIpValidator.isRawIpLiteral("0177.0.0.1")).isTrue();
+        assertThat(SsrfIpValidator.isRawIpLiteral("0x7f.0.0.1")).isTrue();
+        assertThat(SsrfIpValidator.isRawIpLiteral("127.0.0.1.")).isTrue();
+        assertThat(SsrfIpValidator.isRawIpLiteral("[::1]")).isTrue();
+        assertThat(SsrfIpValidator.isRawIpLiteral("api.shop.example.com")).isFalse();
+        assertThat(SsrfIpValidator.isRawIpLiteral("v2.123.example.com")).isFalse();
+
+        // IPv6 bracket normalization under local profile: unbracketed "::1" matches http://[::1]:18089
+        AllowedHostsInterceptor localIpv6Interceptor = new AllowedHostsInterceptor("local-v6", List.of("::1"), true);
+        localIpv6Interceptor.validateUri(URI.create("http://[::1]:18089/orders"));
+        assertThat(SsrfIpValidator.normalizeHostForMatch("[::1]")).isEqualTo("::1");
+        assertThat(SsrfIpValidator.normalizeHostForMatch("::1")).isEqualTo("::1");
+
+        // Null service entry in map does not throw NPE in SharedHttpClientConfig builders
+        Map<String, ApiLinkProperties.ServiceConfig> withNull = new java.util.LinkedHashMap<>();
+        withNull.put("broken", null);
+        ApiLinkProperties propsWithNull = new ApiLinkProperties(
+                1,
+                new ApiLinkProperties.SecurityProperties(List.of("m".repeat(32)), List.of("a".repeat(32)), 65536, List.of()),
+                new ApiLinkProperties.OAuthProperties(false, "", 300, 30, "v1", Map.of()),
+                ApiLinkProperties.DefaultsProperties.standard(),
+                withNull
+        );
+        SsrfValidatingDnsResolver dns = new SsrfValidatingDnsResolver(new SsrfIpValidator(true));
+        try (CloseableHttpClient oAuth = SharedHttpClientConfig.buildOAuthHttpClient(dns);
+             CloseableHttpClient openApi = SharedHttpClientConfig.buildOpenApiHttpClient(dns, propsWithNull)) {
+            SharedHttpClientConfig.ServiceRestClients built =
+                    SharedHttpClientConfig.buildServiceRestClients(oAuth, openApi, propsWithNull, true);
+            assertThat(built.openApiClients()).isEmpty();
+        } catch (IOException ex) {
+            throw new RuntimeException(ex);
+        }
     }
 
     private ApiLinkProperties testProperties() {

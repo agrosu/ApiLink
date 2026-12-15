@@ -1,5 +1,6 @@
 package org.arrowcast.apilink.oauth;
 
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -7,11 +8,14 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 import jakarta.servlet.http.Cookie;
@@ -51,6 +55,10 @@ public class OAuth2SetupController {
     public static final String BINDING_COOKIE_NAME = "apilink_oauth_bind";
     private static final int RANDOM_TOKEN_BYTES = 32;
     private static final HexFormat HEX = HexFormat.of();
+    private static final Set<String> RESERVED_AUTHORIZE_PARAMS = Set.of(
+            "response_type", "client_id", "redirect_uri", "state",
+            "scope", "code_challenge", "code_challenge_method"
+    );
 
     private static final String SUCCESS_HTML = """
             <!doctype html>
@@ -70,6 +78,7 @@ public class OAuth2SetupController {
     private final JdbcTokenVault tokenVault;
     private final TokenCipher tokenCipher;
     private final OAuth2TokenClient tokenClient;
+    private final OAuth2TokenCoordinator tokenCoordinator;
     private final AuditLogger auditLogger;
     private final boolean localOnlyProfile;
     private final SecureRandom secureRandom;
@@ -81,6 +90,7 @@ public class OAuth2SetupController {
             JdbcTokenVault tokenVault,
             TokenCipher tokenCipher,
             OAuth2TokenClient tokenClient,
+            OAuth2TokenCoordinator tokenCoordinator,
             AuditLogger auditLogger,
             Environment environment
     ) {
@@ -89,6 +99,7 @@ public class OAuth2SetupController {
                 tokenVault,
                 tokenCipher,
                 tokenClient,
+                tokenCoordinator,
                 auditLogger,
                 environment.acceptsProfiles(Profiles.of("local"))
                         && !environment.acceptsProfiles(Profiles.of("prod")),
@@ -102,6 +113,7 @@ public class OAuth2SetupController {
             JdbcTokenVault tokenVault,
             TokenCipher tokenCipher,
             OAuth2TokenClient tokenClient,
+            OAuth2TokenCoordinator tokenCoordinator,
             AuditLogger auditLogger,
             boolean localOnlyProfile,
             SecureRandom secureRandom,
@@ -111,6 +123,7 @@ public class OAuth2SetupController {
         this.tokenVault = Objects.requireNonNull(tokenVault, "tokenVault must not be null");
         this.tokenCipher = Objects.requireNonNull(tokenCipher, "tokenCipher must not be null");
         this.tokenClient = Objects.requireNonNull(tokenClient, "tokenClient must not be null");
+        this.tokenCoordinator = Objects.requireNonNull(tokenCoordinator, "tokenCoordinator must not be null");
         this.auditLogger = Objects.requireNonNull(auditLogger, "auditLogger must not be null");
         this.localOnlyProfile = localOnlyProfile;
         this.secureRandom = Objects.requireNonNull(secureRandom, "secureRandom must not be null");
@@ -129,7 +142,8 @@ public class OAuth2SetupController {
 
         String afterOwnerId = "";
         String afterServiceId = "";
-        while (true) {
+        boolean interrupted = false;
+        while (!interrupted) {
             java.util.List<OAuthTokenRecord> batch = tokenVault.findTokensNotUsingKey(
                     activeKeyId, afterOwnerId, afterServiceId, KEY_ROTATION_BATCH_SIZE);
             if (batch.isEmpty()) {
@@ -138,49 +152,21 @@ public class OAuth2SetupController {
             for (OAuthTokenRecord row : batch) {
                 afterOwnerId = row.ownerId();
                 afterServiceId = row.serviceId();
-                try {
-                    String accessAad = AesGcmKeyRingTokenCipher.accessTokenAad(row.ownerId(), row.serviceId());
-                    byte[] accessPlaintext = tokenCipher.decrypt(
-                            row.keyId(), row.accessTokenIv(), row.accessTokenCt(), accessAad);
-                    TokenCipher.EncryptedPayload reencryptedAccess = tokenCipher.encrypt(
-                            activeKeyId, accessPlaintext, accessAad);
-
-                    byte[] refreshIv = null;
-                    byte[] refreshCt = null;
-                    if (row.hasRefreshToken()) {
-                        String refreshAad = AesGcmKeyRingTokenCipher.refreshTokenAad(row.ownerId(), row.serviceId());
-                        byte[] refreshPlaintext = tokenCipher.decrypt(
-                                row.keyId(), row.refreshTokenIv(), row.refreshTokenCt(), refreshAad);
-                        TokenCipher.EncryptedPayload reencryptedRefresh = tokenCipher.encrypt(
-                                activeKeyId, refreshPlaintext, refreshAad);
-                        refreshIv = reencryptedRefresh.iv();
-                        refreshCt = reencryptedRefresh.ciphertext();
+                OwnerServiceKey key = new OwnerServiceKey(row.ownerId(), row.serviceId());
+                Optional<RotationOutcome> outcome = tokenCoordinator.tryExecuteWithKeyLock(
+                        key, () -> rotateSingleToken(key, activeKeyId));
+                if (outcome.isEmpty()) {
+                    skippedCount++;
+                    if (Thread.currentThread().isInterrupted()) {
+                        interrupted = true;
+                        break;
                     }
-
-                    OAuthTokenRecord updated = new OAuthTokenRecord(
-                            row.ownerId(),
-                            row.serviceId(),
-                            row.status(),
-                            activeKeyId,
-                            reencryptedAccess.iv(),
-                            reencryptedAccess.ciphertext(),
-                            refreshIv,
-                            refreshCt,
-                            row.tokenType(),
-                            row.scopes(),
-                            row.accessTokenExpiresAt(),
-                            row.refreshTokenExpiresAt(),
-                            row.lastErrorCode(),
-                            row.version() + 1L,
-                            clock.instant()
-                    );
-                    if (tokenVault.reencryptToken(updated, row.version())) {
-                        rotatedCount++;
-                    } else {
-                        skippedCount++;
-                    }
-                } catch (RuntimeException ex) {
-                    failedCount++;
+                    continue;
+                }
+                switch (outcome.get()) {
+                    case ROTATED -> rotatedCount++;
+                    case SKIPPED -> skippedCount++;
+                    case FAILED -> failedCount++;
                 }
             }
             if (batch.size() < KEY_ROTATION_BATCH_SIZE) {
@@ -198,6 +184,75 @@ public class OAuth2SetupController {
                         "skippedCount", skippedCount,
                         "failedCount", failedCount
                 ));
+    }
+
+    private RotationOutcome rotateSingleToken(OwnerServiceKey key, String activeKeyId) {
+        byte[] accessPlaintext = null;
+        byte[] refreshPlaintext = null;
+        try {
+            Optional<OAuthTokenRecord> currentOpt = tokenVault.findToken(key);
+            if (currentOpt.isEmpty()) {
+                return RotationOutcome.SKIPPED;
+            }
+            OAuthTokenRecord current = currentOpt.get();
+            if (activeKeyId.equals(current.keyId())) {
+                return RotationOutcome.SKIPPED;
+            }
+
+            String accessAad = AesGcmKeyRingTokenCipher.accessTokenAad(current.ownerId(), current.serviceId());
+            accessPlaintext = tokenCipher.decrypt(
+                    current.keyId(), current.accessTokenIv(), current.accessTokenCt(), accessAad);
+            TokenCipher.EncryptedPayload reencryptedAccess = tokenCipher.encrypt(
+                    activeKeyId, accessPlaintext, accessAad);
+
+            byte[] refreshIv = null;
+            byte[] refreshCt = null;
+            if (current.hasRefreshToken()) {
+                String refreshAad = AesGcmKeyRingTokenCipher.refreshTokenAad(current.ownerId(), current.serviceId());
+                refreshPlaintext = tokenCipher.decrypt(
+                        current.keyId(), current.refreshTokenIv(), current.refreshTokenCt(), refreshAad);
+                TokenCipher.EncryptedPayload reencryptedRefresh = tokenCipher.encrypt(
+                        activeKeyId, refreshPlaintext, refreshAad);
+                refreshIv = reencryptedRefresh.iv();
+                refreshCt = reencryptedRefresh.ciphertext();
+            }
+
+            OAuthTokenRecord updated = new OAuthTokenRecord(
+                    current.ownerId(),
+                    current.serviceId(),
+                    current.status(),
+                    activeKeyId,
+                    reencryptedAccess.iv(),
+                    reencryptedAccess.ciphertext(),
+                    refreshIv,
+                    refreshCt,
+                    current.tokenType(),
+                    current.scopes(),
+                    current.accessTokenExpiresAt(),
+                    current.refreshTokenExpiresAt(),
+                    current.lastErrorCode(),
+                    current.version(),
+                    clock.instant()
+            );
+            return tokenVault.reencryptToken(updated, current.version(), current.keyId())
+                    ? RotationOutcome.ROTATED
+                    : RotationOutcome.SKIPPED;
+        } catch (RuntimeException ex) {
+            return RotationOutcome.FAILED;
+        } finally {
+            if (accessPlaintext != null) {
+                Arrays.fill(accessPlaintext, (byte) 0);
+            }
+            if (refreshPlaintext != null) {
+                Arrays.fill(refreshPlaintext, (byte) 0);
+            }
+        }
+    }
+
+    private enum RotationOutcome {
+        ROTATED,
+        SKIPPED,
+        FAILED
     }
 
     @PostMapping("/admin/oauth/{serviceId}/start")
@@ -325,7 +380,9 @@ public class OAuth2SetupController {
             authorizeUri.queryParam("code_challenge_method", "S256");
         }
         for (Map.Entry<String, String> extra : auth.extraAuthorizeParams().entrySet()) {
-            if (extra.getKey() != null && extra.getValue() != null) {
+            if (extra.getKey() != null
+                    && !RESERVED_AUTHORIZE_PARAMS.contains(extra.getKey().toLowerCase(Locale.ROOT))
+                    && extra.getValue() != null) {
                 authorizeUri.queryParam(extra.getKey(), extra.getValue());
             }
         }
@@ -334,7 +391,7 @@ public class OAuth2SetupController {
                 .httpOnly(true)
                 .secure(!localOnlyProfile)
                 .sameSite("Lax")
-                .path(callbackPath(flow.serviceId()))
+                .path(callbackCookiePath(flow.serviceId()))
                 .maxAge(Duration.ofSeconds(properties.oauth().stateTtlSeconds()))
                 .build();
 
@@ -353,6 +410,11 @@ public class OAuth2SetupController {
             @RequestParam(name = "error", required = false) String error,
             HttpServletRequest request
     ) {
+        ApiLinkProperties.ServiceConfig service = properties.services().get(serviceId);
+        if (service == null || service.auth() == null || !service.auth().isOAuth2AuthorizationCode()) {
+            return forbiddenHtml();
+        }
+
         String correlationId = UUID.randomUUID().toString();
         ResponseCookie clearCookie = clearBindingCookie(serviceId);
         String cookieNonce = extractBindingCookie(request);
@@ -404,7 +466,11 @@ public class OAuth2SetupController {
                     flow.pkceVerifierCt(),
                     AesGcmKeyRingTokenCipher.pkceVerifierAad(flow.ownerId(), flow.serviceId(), flow.stateHash())
             );
-            codeVerifier = new String(verifierBytes, StandardCharsets.UTF_8);
+            try {
+                codeVerifier = new String(verifierBytes, StandardCharsets.UTF_8);
+            } finally {
+                Arrays.fill(verifierBytes, (byte) 0);
+            }
         }
 
         OAuth2TokenClient.TokenResponse tokenResponse;
@@ -421,21 +487,32 @@ public class OAuth2SetupController {
         }
 
         String activeKeyId = properties.oauth().activeKeyId();
-        TokenCipher.EncryptedPayload encryptedAccess = tokenCipher.encrypt(
-                activeKeyId,
-                tokenResponse.accessToken().getBytes(StandardCharsets.UTF_8),
-                AesGcmKeyRingTokenCipher.accessTokenAad(flow.ownerId(), serviceId)
-        );
+        byte[] accessBytes = tokenResponse.accessToken().getBytes(StandardCharsets.UTF_8);
+        TokenCipher.EncryptedPayload encryptedAccess;
+        try {
+            encryptedAccess = tokenCipher.encrypt(
+                    activeKeyId,
+                    accessBytes,
+                    AesGcmKeyRingTokenCipher.accessTokenAad(flow.ownerId(), serviceId)
+            );
+        } finally {
+            Arrays.fill(accessBytes, (byte) 0);
+        }
         byte[] refreshIv = null;
         byte[] refreshCt = null;
         if (tokenResponse.refreshToken() != null && !tokenResponse.refreshToken().isBlank()) {
-            TokenCipher.EncryptedPayload encryptedRefresh = tokenCipher.encrypt(
-                    activeKeyId,
-                    tokenResponse.refreshToken().getBytes(StandardCharsets.UTF_8),
-                    AesGcmKeyRingTokenCipher.refreshTokenAad(flow.ownerId(), serviceId)
-            );
-            refreshIv = encryptedRefresh.iv();
-            refreshCt = encryptedRefresh.ciphertext();
+            byte[] refreshBytes = tokenResponse.refreshToken().getBytes(StandardCharsets.UTF_8);
+            try {
+                TokenCipher.EncryptedPayload encryptedRefresh = tokenCipher.encrypt(
+                        activeKeyId,
+                        refreshBytes,
+                        AesGcmKeyRingTokenCipher.refreshTokenAad(flow.ownerId(), serviceId)
+                );
+                refreshIv = encryptedRefresh.iv();
+                refreshCt = encryptedRefresh.ciphertext();
+            } finally {
+                Arrays.fill(refreshBytes, (byte) 0);
+            }
         }
 
         OAuthTokenRecord tokenRecord = new OAuthTokenRecord(
@@ -471,9 +548,22 @@ public class OAuth2SetupController {
                 .httpOnly(true)
                 .secure(!localOnlyProfile)
                 .sameSite("Lax")
-                .path(callbackPath(serviceId))
+                .path(callbackCookiePath(serviceId))
                 .maxAge(Duration.ZERO)
                 .build();
+    }
+
+    private String callbackCookiePath(String serviceId) {
+        String url = callbackUrl(serviceId);
+        try {
+            String rawPath = URI.create(url).getRawPath();
+            if (rawPath != null && !rawPath.isBlank()) {
+                return rawPath;
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Fall through to direct callback path
+        }
+        return callbackPath(serviceId);
     }
 
     private String callbackUrl(String serviceId) {

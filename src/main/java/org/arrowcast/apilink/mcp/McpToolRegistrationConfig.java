@@ -15,9 +15,12 @@ import org.arrowcast.apilink.connector.openapi.OpenApiConnector;
 import org.arrowcast.apilink.gateway.InvocationResult;
 import org.arrowcast.apilink.gateway.ToolInvocationPipeline;
 import org.arrowcast.apilink.security.McpRequestGuardFilter;
+import org.arrowcast.apilink.spi.ApiLinkException;
 import org.arrowcast.apilink.spi.ExecutionContext;
 import org.arrowcast.apilink.spi.ToolCall;
 import org.arrowcast.apilink.spi.ToolDefinition;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.mcp.customizer.McpServerCustomizer;
 import org.springframework.ai.mcp.server.webmvc.transport.WebMvcStatelessServerTransport;
 import org.springframework.context.annotation.Bean;
@@ -34,6 +37,8 @@ public class McpToolRegistrationConfig {
 
     public static final String CTX_CORRELATION_ID = "correlationId";
     public static final String CTX_MCP_REQUEST_ID = "mcpRequestId";
+
+    private static final Logger log = LoggerFactory.getLogger(McpToolRegistrationConfig.class);
 
     @Bean
     public McpServerCustomizer<WebMvcStatelessServerTransport.Builder> mcpTransportContextCustomizer() {
@@ -108,7 +113,21 @@ public class McpToolRegistrationConfig {
                 : Map.of();
 
         ToolCall call = new ToolCall(definition.toolName(), definition.serviceId(), arguments, context);
-        InvocationResult result = pipeline.invoke(call);
+        InvocationResult result;
+        try {
+            result = pipeline.invoke(call);
+        } catch (RuntimeException ex) {
+            log.atWarn()
+                    .addKeyValue("tool_name", definition.toolName())
+                    .addKeyValue("correlation_id", correlationId)
+                    .log("Unexpected runtime error escaped ToolInvocationPipeline; failing closed");
+            result = new InvocationResult.Denied(
+                    ApiLinkException.ErrorCode.UPSTREAM_ERROR,
+                    "Tool execution failed unexpectedly",
+                    true,
+                    null
+            );
+        }
 
         return switch (result) {
             case InvocationResult.Completed completed -> McpSchema.CallToolResult.builder()

@@ -3,6 +3,7 @@ package org.arrowcast.apilink.oauth;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -11,6 +12,7 @@ import java.util.Optional;
 import java.util.function.Function;
 
 import org.arrowcast.apilink.spi.OwnerServiceKey;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -26,13 +28,22 @@ import org.springframework.transaction.support.TransactionTemplate;
 @ConditionalOnProperty(prefix = "apilink.oauth", name = "enabled", havingValue = "true")
 public class JdbcTokenVault {
 
+    private static final int EXPIRED_CLEANUP_BATCH_LIMIT = 100;
+
     private final JdbcClient jdbcClient;
     private final TransactionTemplate transactionTemplate;
+    private final Clock clock;
 
+    @Autowired
     public JdbcTokenVault(JdbcClient jdbcClient, PlatformTransactionManager transactionManager) {
+        this(jdbcClient, transactionManager, Clock.systemUTC());
+    }
+
+    JdbcTokenVault(JdbcClient jdbcClient, PlatformTransactionManager transactionManager, Clock clock) {
         this.jdbcClient = Objects.requireNonNull(jdbcClient, "jdbcClient must not be null");
         this.transactionTemplate = new TransactionTemplate(
                 Objects.requireNonNull(transactionManager, "transactionManager must not be null"));
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
     public Optional<OAuthTokenRecord> findToken(OwnerServiceKey key) {
@@ -168,30 +179,50 @@ public class JdbcTokenVault {
 
     public void insertPendingFlow(PendingFlowRecord record) {
         Objects.requireNonNull(record, "record must not be null");
-        transactionTemplate.executeWithoutResult(status -> {
-            jdbcClient.sql("DELETE FROM oauth_pending_flows WHERE expires_at <= now()").update();
-            jdbcClient.sql("""
-                    INSERT INTO oauth_pending_flows (
-                        state_hash, launch_ticket_hash, owner_id, service_id, key_id,
-                        pkce_verifier_iv, pkce_verifier_ct, browser_binding_hash,
-                        launch_consumed_at, expires_at, created_at
-                    ) VALUES (
-                        :stateHash, :launchTicketHash, :ownerId, :serviceId, :keyId,
-                        :pkceVerifierIv, :pkceVerifierCt, :browserBindingHash,
-                        NULL, :expiresAt, now()
+        Timestamp now = toTimestamp(clock.instant());
+        cleanupExpiredPendingFlowsBestEffort(now);
+        transactionTemplate.executeWithoutResult(status -> jdbcClient.sql("""
+                INSERT INTO oauth_pending_flows (
+                    state_hash, launch_ticket_hash, owner_id, service_id, key_id,
+                    pkce_verifier_iv, pkce_verifier_ct, browser_binding_hash,
+                    launch_consumed_at, expires_at, created_at
+                ) VALUES (
+                    :stateHash, :launchTicketHash, :ownerId, :serviceId, :keyId,
+                    :pkceVerifierIv, :pkceVerifierCt, :browserBindingHash,
+                    NULL, :expiresAt, :createdAt
+                )
+                """)
+                .param("stateHash", record.stateHash())
+                .param("launchTicketHash", record.launchTicketHash())
+                .param("ownerId", record.ownerId())
+                .param("serviceId", record.serviceId())
+                .param("keyId", record.keyId())
+                .param("pkceVerifierIv", record.pkceVerifierIv())
+                .param("pkceVerifierCt", record.pkceVerifierCt())
+                .param("browserBindingHash", record.browserBindingHash())
+                .param("expiresAt", toTimestamp(record.expiresAt()))
+                .param("createdAt", record.createdAt() != null ? toTimestamp(record.createdAt()) : now)
+                .update());
+    }
+
+    private void cleanupExpiredPendingFlowsBestEffort(Timestamp now) {
+        try {
+            transactionTemplate.executeWithoutResult(status -> jdbcClient.sql("""
+                    DELETE FROM oauth_pending_flows
+                    WHERE launch_ticket_hash IN (
+                        SELECT launch_ticket_hash
+                        FROM oauth_pending_flows
+                        WHERE expires_at <= :now
+                        FOR UPDATE SKIP LOCKED
+                        LIMIT :limit
                     )
                     """)
-                    .param("stateHash", record.stateHash())
-                    .param("launchTicketHash", record.launchTicketHash())
-                    .param("ownerId", record.ownerId())
-                    .param("serviceId", record.serviceId())
-                    .param("keyId", record.keyId())
-                    .param("pkceVerifierIv", record.pkceVerifierIv())
-                    .param("pkceVerifierCt", record.pkceVerifierCt())
-                    .param("browserBindingHash", record.browserBindingHash())
-                    .param("expiresAt", toTimestamp(record.expiresAt()))
-                    .update();
-        });
+                    .param("now", now)
+                    .param("limit", EXPIRED_CLEANUP_BATCH_LIMIT)
+                    .update());
+        } catch (RuntimeException ignored) {
+            // Best-effort bounded cleanup must never fail or deadlock new flow insertion
+        }
     }
 
     /**
@@ -206,17 +237,19 @@ public class JdbcTokenVault {
         Objects.requireNonNull(launchTicketHash, "launchTicketHash must not be null");
         Objects.requireNonNull(browserSessionBinder, "browserSessionBinder must not be null");
 
+        Timestamp now = toTimestamp(clock.instant());
         return transactionTemplate.execute(status -> {
             Optional<PendingFlowRecord> claimed = jdbcClient.sql("""
                     UPDATE oauth_pending_flows
-                    SET launch_consumed_at = now()
+                    SET launch_consumed_at = :now
                     WHERE launch_ticket_hash = :launchTicketHash
                       AND launch_consumed_at IS NULL
-                      AND expires_at > now()
+                      AND expires_at > :now
                     RETURNING state_hash, launch_ticket_hash, owner_id, service_id, key_id,
                               pkce_verifier_iv, pkce_verifier_ct, browser_binding_hash,
                               launch_consumed_at, expires_at, created_at
                     """)
+                    .param("now", now)
                     .param("launchTicketHash", launchTicketHash)
                     .query(JdbcTokenVault::mapPendingFlowRecord)
                     .optional();
@@ -256,13 +289,14 @@ public class JdbcTokenVault {
         Objects.requireNonNull(serviceId, "serviceId must not be null");
         Objects.requireNonNull(browserBindingHash, "browserBindingHash must not be null");
 
+        Timestamp now = toTimestamp(clock.instant());
         return transactionTemplate.execute(status -> jdbcClient.sql("""
                 DELETE FROM oauth_pending_flows
                 WHERE state_hash = :stateHash
                   AND service_id = :serviceId
                   AND browser_binding_hash = :browserBindingHash
                   AND launch_consumed_at IS NOT NULL
-                  AND expires_at > now()
+                  AND expires_at > :now
                 RETURNING state_hash, launch_ticket_hash, owner_id, service_id, key_id,
                           pkce_verifier_iv, pkce_verifier_ct, browser_binding_hash,
                           launch_consumed_at, expires_at, created_at
@@ -270,6 +304,7 @@ public class JdbcTokenVault {
                 .param("stateHash", stateHash)
                 .param("serviceId", serviceId)
                 .param("browserBindingHash", browserBindingHash)
+                .param("now", now)
                 .query(JdbcTokenVault::mapPendingFlowRecord)
                 .optional());
     }
@@ -311,8 +346,16 @@ public class JdbcTokenVault {
                 .list();
     }
 
-    public boolean reencryptToken(OAuthTokenRecord updated, long expectedVersion) {
+    /**
+     * Re-encrypts stored access/refresh ciphertexts under a new {@code key_id} without incrementing
+     * the semantic token {@code version}. Gating on both {@code version = :expectedVersion} and
+     * {@code key_id = :expectedKeyId} prevents key rotation from clobbering concurrent token
+     * refreshes, causing spurious CAS conflicts that discard rotated refresh tokens, or masking
+     * 401 force-refresh version checks.
+     */
+    public boolean reencryptToken(OAuthTokenRecord updated, long expectedVersion, String expectedKeyId) {
         Objects.requireNonNull(updated, "updated must not be null");
+        Objects.requireNonNull(expectedKeyId, "expectedKeyId must not be null");
         return Boolean.TRUE.equals(transactionTemplate.execute(status -> {
             int rows = jdbcClient.sql("""
                     UPDATE oauth_tokens
@@ -321,11 +364,11 @@ public class JdbcTokenVault {
                         access_token_ct = :accessTokenCt,
                         refresh_token_iv = :refreshTokenIv,
                         refresh_token_ct = :refreshTokenCt,
-                        version = version + 1,
                         updated_at = now()
                     WHERE owner_id = :ownerId
                       AND service_id = :serviceId
                       AND version = :expectedVersion
+                      AND key_id = :expectedKeyId
                     """)
                     .param("keyId", updated.keyId())
                     .param("accessTokenIv", updated.accessTokenIv())
@@ -335,6 +378,7 @@ public class JdbcTokenVault {
                     .param("ownerId", updated.ownerId())
                     .param("serviceId", updated.serviceId())
                     .param("expectedVersion", expectedVersion)
+                    .param("expectedKeyId", expectedKeyId)
                     .update();
             return rows == 1;
         }));

@@ -156,6 +156,22 @@ class OAuth2TokenCoordinatorTest {
         filter.doFilter(overflowReq, overflowRes, passThrough);
         assertThat(overflowRes.getStatus()).isEqualTo(429);
         assertThat(overflowRes.getHeader("Retry-After")).isNotBlank();
+
+        // 3. Context-path prefixed OAuth requests are still rate-limited (no fail-open bypass)
+        for (int i = 0; i < 2; i++) {
+            MockHttpServletRequest ctxReq = new MockHttpServletRequest("GET", "/apilink/oauth/launch/t-" + i);
+            ctxReq.setContextPath("/apilink");
+            ctxReq.setRemoteAddr("203.0.113.55");
+            MockHttpServletResponse ctxRes = new MockHttpServletResponse();
+            filter.doFilter(ctxReq, ctxRes, passThrough);
+            assertThat(ctxRes.getStatus()).isEqualTo(200);
+        }
+        MockHttpServletRequest ctxOverflowReq = new MockHttpServletRequest("GET", "/apilink/oauth/shop/callback");
+        ctxOverflowReq.setContextPath("/apilink");
+        ctxOverflowReq.setRemoteAddr("203.0.113.55");
+        MockHttpServletResponse ctxOverflowRes = new MockHttpServletResponse();
+        filter.doFilter(ctxOverflowReq, ctxOverflowRes, passThrough);
+        assertThat(ctxOverflowRes.getStatus()).isEqualTo(429);
     }
 
     @Test

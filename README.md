@@ -95,7 +95,7 @@ apilink:
       enabled: true
       mask: "[REDACTED]"
       field-names: [email, phone, ssn, password, secret, token, authorization]
-      exclude-field-names: [nextPageToken, pageToken, continuationToken, cursorToken, tokenCount, maxTokens, emailVerified, phoneVerified, phoneType]
+      exclude-field-names: [nextPageToken, pageToken, continuationToken, cursorToken, tokenCount, maxTokens, emailVerified, phoneVerified, phoneType, authorizationsEnabled]
       built-in-patterns: [email, phone, jwt, bearer]
       custom-re2j-patterns: {}
     audit:
