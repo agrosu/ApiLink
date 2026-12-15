@@ -206,7 +206,7 @@ public class SecurityConfig {
                 FilterChain filterChain
         ) throws ServletException, IOException {
             String header = request.getHeader(HttpHeaders.AUTHORIZATION);
-            if (header != null && header.startsWith(BEARER_PREFIX)) {
+            if (header != null && header.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())) {
                 String candidate = header.substring(BEARER_PREFIX.length()).trim();
                 if (!candidate.isEmpty() && matchesAny(candidate)) {
                     UsernamePasswordAuthenticationToken auth = new UsernamePasswordAuthenticationToken(

@@ -495,6 +495,462 @@ class OpenApiCatalogLoaderTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void convertsOas30BooleanExclusiveBoundsToDraft202012NumericBoundsAndValidates() throws Exception {
+        String oas30Spec = """
+                openapi: "3.0.3"
+                info:
+                  title: Bounds Spec
+                  version: "1.0.0"
+                paths:
+                  /limits:
+                    post:
+                      operationId: setLimits
+                      summary: Set numeric limits
+                      requestBody:
+                        required: true
+                        content:
+                          application/json:
+                            schema:
+                              type: object
+                              required: [strictPositive, inclusiveMin, strictBelowMax, oas31Numeric]
+                              properties:
+                                strictPositive:
+                                  type: integer
+                                  minimum: 0
+                                  exclusiveMinimum: true
+                                inclusiveMin:
+                                  type: integer
+                                  minimum: 0
+                                  exclusiveMinimum: false
+                                strictBelowMax:
+                                  type: number
+                                  maximum: 100
+                                  exclusiveMaximum: true
+                                oas31Numeric:
+                                  type: integer
+                                  exclusiveMinimum: 5
+                                  exclusiveMaximum: 10
+                      responses:
+                        "200":
+                          description: OK
+                """;
+        Path tempSpec = Files.createTempFile("apilink-oas30-bounds-", ".yaml");
+        try {
+            byte[] bytes = oas30Spec.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            Files.write(tempSpec, bytes);
+            String sha = OpenApiCatalogLoader.sha256Hex(bytes);
+
+            ApiLinkProperties props = propertiesForSpec(
+                    tempSpec.toUri().toString(),
+                    sha,
+                    List.of("setLimits"),
+                    List.of(),
+                    List.of("payments__setLimits")
+            );
+            OpenApiCatalogLoader loader = new OpenApiCatalogLoader(props, new DefaultResourceLoader());
+            OpenApiOperationSpec op = loader.loadAll().get("payments__setLimits");
+            assertThat(op).isNotNull();
+
+            Map<String, Object> body = (Map<String, Object>)
+                    ((Map<String, Object>) op.inputJsonSchema().get("properties")).get("body");
+            Map<String, Object> bodyProps = (Map<String, Object>) body.get("properties");
+
+            assertThat((Map<String, Object>) bodyProps.get("strictPositive"))
+                    .containsEntry("exclusiveMinimum", 0L)
+                    .doesNotContainKey("minimum");
+            assertThat((Map<String, Object>) bodyProps.get("inclusiveMin"))
+                    .containsEntry("minimum", 0L)
+                    .doesNotContainKey("exclusiveMinimum");
+            assertThat((Map<String, Object>) bodyProps.get("strictBelowMax"))
+                    .containsEntry("exclusiveMaximum", 100L)
+                    .doesNotContainKey("maximum");
+            assertThat((Map<String, Object>) bodyProps.get("oas31Numeric"))
+                    .containsEntry("exclusiveMinimum", 5L)
+                    .containsEntry("exclusiveMaximum", 10L);
+
+            tools.jackson.databind.ObjectMapper mapper = new tools.jackson.databind.ObjectMapper();
+            OpenApiConnector mockConnector = org.mockito.Mockito.mock(OpenApiConnector.class);
+            org.mockito.Mockito.when(mockConnector.activeToolNames()).thenReturn(java.util.Set.of("payments__setLimits"));
+            org.mockito.Mockito.when(mockConnector.findOperation("payments__setLimits"))
+                    .thenReturn(java.util.Optional.of(op));
+            org.mockito.Mockito.when(mockConnector.execute(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                    .thenReturn(new org.arrowcast.apilink.spi.ToolExecutionOutput(
+                            200, "{\"ok\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                            "application/json", "req-bounds", java.util.OptionalLong.empty()));
+            org.arrowcast.apilink.spi.CredentialProvider mockCreds =
+                    org.mockito.Mockito.mock(org.arrowcast.apilink.spi.CredentialProvider.class);
+            org.mockito.Mockito.when(mockCreds.resolve(org.mockito.ArgumentMatchers.any()))
+                    .thenReturn(new org.arrowcast.apilink.spi.CredentialProvider.ResolvedCredential(
+                            "X-Api-Key", "k", java.util.OptionalLong.empty()));
+
+            org.arrowcast.apilink.gateway.ToolInvocationPipeline pipeline =
+                    new org.arrowcast.apilink.gateway.ToolInvocationPipeline(
+                            props, mockConnector, new org.arrowcast.apilink.gateway.Bucket4jRateLimiter(props),
+                            mockCreds, new org.arrowcast.apilink.gateway.JsonTruncator(mapper),
+                            new org.arrowcast.apilink.gateway.PiiRedactor(props),
+                            new org.arrowcast.apilink.gateway.AuditLogger(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
+                            mapper
+                    );
+            org.arrowcast.apilink.spi.ExecutionContext ctx = new org.arrowcast.apilink.spi.ExecutionContext(
+                    "default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
+
+            // Valid strictly inside bounds
+            org.arrowcast.apilink.gateway.InvocationResult valid = pipeline.invoke(new org.arrowcast.apilink.spi.ToolCall(
+                    "payments__setLimits", "payments",
+                    Map.of("body", Map.of(
+                            "strictPositive", 1,
+                            "inclusiveMin", 0,
+                            "strictBelowMax", 99.5,
+                            "oas31Numeric", 6
+                    )),
+                    ctx
+            ));
+            assertThat(valid).isInstanceOf(org.arrowcast.apilink.gateway.InvocationResult.Completed.class);
+
+            // Violates OAS 3.0 exclusiveMinimum: true (0 is NOT > 0) -> INVALID_ARGUMENTS
+            org.arrowcast.apilink.gateway.InvocationResult zeroViolatesExclusiveMin = pipeline.invoke(
+                    new org.arrowcast.apilink.spi.ToolCall(
+                            "payments__setLimits", "payments",
+                            Map.of("body", Map.of(
+                                    "strictPositive", 0,
+                                    "inclusiveMin", 0,
+                                    "strictBelowMax", 99.5,
+                                    "oas31Numeric", 6
+                            )),
+                            ctx
+                    ));
+            assertThat(zeroViolatesExclusiveMin).isInstanceOf(org.arrowcast.apilink.gateway.InvocationResult.Denied.class);
+            assertThat(((org.arrowcast.apilink.gateway.InvocationResult.Denied) zeroViolatesExclusiveMin).code())
+                    .isEqualTo(org.arrowcast.apilink.spi.ApiLinkException.ErrorCode.INVALID_ARGUMENTS);
+
+            // Violates OAS 3.0 exclusiveMaximum: true (100 is NOT < 100) -> INVALID_ARGUMENTS
+            org.arrowcast.apilink.gateway.InvocationResult maxViolatesExclusiveMax = pipeline.invoke(
+                    new org.arrowcast.apilink.spi.ToolCall(
+                            "payments__setLimits", "payments",
+                            Map.of("body", Map.of(
+                                    "strictPositive", 1,
+                                    "inclusiveMin", 0,
+                                    "strictBelowMax", 100,
+                                    "oas31Numeric", 6
+                            )),
+                            ctx
+                    ));
+            assertThat(maxViolatesExclusiveMax).isInstanceOf(org.arrowcast.apilink.gateway.InvocationResult.Denied.class);
+            assertThat(((org.arrowcast.apilink.gateway.InvocationResult.Denied) maxViolatesExclusiveMax).code())
+                    .isEqualTo(org.arrowcast.apilink.spi.ApiLinkException.ErrorCode.INVALID_ARGUMENTS);
+        } finally {
+            Files.deleteIfExists(tempSpec);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void preservesAllOfEnumItemsAdditionalPropertiesMultiTypeArraysUnionSiblingsAndComplexEnumConst() throws Exception {
+        String specYaml = """
+                openapi: "3.1.0"
+                info:
+                  title: Fidelity Spec
+                  version: "1.0.0"
+                paths:
+                  /items:
+                    post:
+                      operationId: createItem
+                      requestBody:
+                        required: true
+                        content:
+                          application/json:
+                            schema:
+                              type: object
+                              properties:
+                                status:
+                                  description: Overridden status description
+                                  allOf:
+                                    - $ref: "#/components/schemas/StatusEnum"
+                                strictObj:
+                                  allOf:
+                                    - type: object
+                                      additionalProperties: false
+                                      properties:
+                                        a: { type: string }
+                                    - type: object
+                                      properties:
+                                        b: { type: integer }
+                                tagsAllOf:
+                                  allOf:
+                                    - type: array
+                                      items: { type: string }
+                                flexibleId:
+                                  type: ["string", "integer"]
+                                complexEnum:
+                                  enum:
+                                    - ["x", 1]
+                                    - { "k": "v" }
+                                complexConst:
+                                  const:
+                                    nested: [1, 2]
+                                parentWithUnion:
+                                  type: object
+                                  required: [commonId]
+                                  additionalProperties: false
+                                  properties:
+                                    commonId: { type: string }
+                                    kind: { type: string }
+                                  oneOf:
+                                    - required: [kind]
+                                      properties:
+                                        kind: { const: "a" }
+                                    - required: [kind]
+                                      properties:
+                                        kind: { const: "b" }
+                      responses:
+                        "200":
+                          description: OK
+                components:
+                  schemas:
+                    StatusEnum:
+                      type: string
+                      enum: ["OPEN", "CLOSED"]
+                      default: "OPEN"
+                """;
+        Path tempSpec = Files.createTempFile("apilink-fidelity-spec-", ".yaml");
+        try {
+            byte[] bytes = specYaml.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            Files.write(tempSpec, bytes);
+            String sha = OpenApiCatalogLoader.sha256Hex(bytes);
+
+            ApiLinkProperties props = propertiesForSpec(
+                    tempSpec.toUri().toString(), sha,
+                    List.of("createItem"), List.of(), List.of("payments__createItem"));
+            OpenApiOperationSpec op = new OpenApiCatalogLoader(props, new DefaultResourceLoader())
+                    .loadAll().get("payments__createItem");
+            assertThat(op).isNotNull();
+
+            Map<String, Object> body = (Map<String, Object>)
+                    ((Map<String, Object>) op.inputJsonSchema().get("properties")).get("body");
+            Map<String, Object> bodyProps = (Map<String, Object>) body.get("properties");
+
+            // 1. allOf wrapping $ref preserves enum, default, type, and parent description
+            Map<String, Object> statusSchema = (Map<String, Object>) bodyProps.get("status");
+            assertThat(statusSchema)
+                    .containsEntry("type", "string")
+                    .containsEntry("description", "Overridden status description")
+                    .containsEntry("default", "OPEN");
+            assertThat((List<Object>) statusSchema.get("enum")).containsExactly("OPEN", "CLOSED");
+
+            // 2. allOf preserves additionalProperties: false and array items
+            assertThat((Map<String, Object>) bodyProps.get("strictObj"))
+                    .containsEntry("additionalProperties", false);
+            assertThat((Map<String, Object>) bodyProps.get("tagsAllOf"))
+                    .containsEntry("type", "array")
+                    .containsKey("items");
+
+            // 3. OAS 3.1 multi-type array preserved as List<String> (not collapsed to "object")
+            assertThat(((Map<String, Object>) bodyProps.get("flexibleId")).get("type"))
+                    .isEqualTo(List.of("string", "integer"));
+
+            // 4. Complex array/object enum & const values compiled without JsonNodeException
+            assertThat((List<Object>) ((Map<String, Object>) bodyProps.get("complexEnum")).get("enum"))
+                    .containsExactly(List.of("x", 1L), Map.of("k", "v"));
+            assertThat(((Map<String, Object>) bodyProps.get("complexConst")).get("const"))
+                    .isEqualTo(Map.of("nested", List.of(1L, 2L)));
+
+            // 5. compactUnion preserves sibling type, properties, required, and additionalProperties
+            Map<String, Object> unionSchema = (Map<String, Object>) bodyProps.get("parentWithUnion");
+            assertThat(unionSchema)
+                    .containsEntry("type", "object")
+                    .containsEntry("additionalProperties", false)
+                    .containsKey("oneOf")
+                    .containsKey("properties");
+            assertThat((List<String>) unionSchema.get("required")).containsExactly("commonId");
+
+            // 6. Validate multi-type array end-to-end through ToolInvocationPipeline
+            tools.jackson.databind.ObjectMapper mapper = new tools.jackson.databind.ObjectMapper();
+            OpenApiConnector mockConnector = org.mockito.Mockito.mock(OpenApiConnector.class);
+            org.mockito.Mockito.when(mockConnector.activeToolNames()).thenReturn(java.util.Set.of("payments__createItem"));
+            org.mockito.Mockito.when(mockConnector.findOperation("payments__createItem"))
+                    .thenReturn(java.util.Optional.of(op));
+            org.mockito.Mockito.when(mockConnector.execute(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                    .thenReturn(new org.arrowcast.apilink.spi.ToolExecutionOutput(
+                            200, "{\"ok\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                            "application/json", "req-fid", java.util.OptionalLong.empty()));
+            org.arrowcast.apilink.spi.CredentialProvider mockCreds =
+                    org.mockito.Mockito.mock(org.arrowcast.apilink.spi.CredentialProvider.class);
+            org.mockito.Mockito.when(mockCreds.resolve(org.mockito.ArgumentMatchers.any()))
+                    .thenReturn(new org.arrowcast.apilink.spi.CredentialProvider.ResolvedCredential(
+                            "X-Api-Key", "k", java.util.OptionalLong.empty()));
+            org.arrowcast.apilink.gateway.ToolInvocationPipeline pipeline =
+                    new org.arrowcast.apilink.gateway.ToolInvocationPipeline(
+                            props, mockConnector, new org.arrowcast.apilink.gateway.Bucket4jRateLimiter(props),
+                            mockCreds, new org.arrowcast.apilink.gateway.JsonTruncator(mapper),
+                            new org.arrowcast.apilink.gateway.PiiRedactor(props),
+                            new org.arrowcast.apilink.gateway.AuditLogger(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
+                            mapper);
+            org.arrowcast.apilink.spi.ExecutionContext ctx = new org.arrowcast.apilink.spi.ExecutionContext(
+                    "default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
+
+            assertThat(pipeline.invoke(new org.arrowcast.apilink.spi.ToolCall(
+                    "payments__createItem", "payments", Map.of("body", Map.of("flexibleId", "abc", "status", "OPEN")), ctx)))
+                    .isInstanceOf(org.arrowcast.apilink.gateway.InvocationResult.Completed.class);
+            assertThat(pipeline.invoke(new org.arrowcast.apilink.spi.ToolCall(
+                    "payments__createItem", "payments", Map.of("body", Map.of("flexibleId", 42)), ctx)))
+                    .isInstanceOf(org.arrowcast.apilink.gateway.InvocationResult.Completed.class);
+            // Invalid enum value rejected because allOf preserved enum!
+            assertThat(pipeline.invoke(new org.arrowcast.apilink.spi.ToolCall(
+                    "payments__createItem", "payments", Map.of("body", Map.of("status", "INVALID_STATUS")), ctx)))
+                    .isInstanceOf(org.arrowcast.apilink.gateway.InvocationResult.Denied.class);
+            // Boolean rejected by ["string", "integer"]!
+            assertThat(pipeline.invoke(new org.arrowcast.apilink.spi.ToolCall(
+                    "payments__createItem", "payments", Map.of("body", Map.of("flexibleId", true)), ctx)))
+                    .isInstanceOf(org.arrowcast.apilink.gateway.InvocationResult.Denied.class);
+        } finally {
+            Files.deleteIfExists(tempSpec);
+        }
+    }
+
+    @Test
+    void failsBootWhenPathTemplatePlaceholderHasNoDeclaredInPathParameter() throws Exception {
+        String brokenPathSpec = """
+                openapi: "3.0.3"
+                info:
+                  title: Broken Path Spec
+                  version: "1.0.0"
+                paths:
+                  /orders/{orderId}:
+                    get:
+                      operationId: getOrder
+                      parameters:
+                        - name: wrongParamName
+                          in: path
+                          required: true
+                          schema: { type: string }
+                      responses:
+                        "200":
+                          description: OK
+                """;
+        Path tempSpec = Files.createTempFile("apilink-broken-path-", ".yaml");
+        try {
+            byte[] bytes = brokenPathSpec.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            Files.write(tempSpec, bytes);
+            String sha = OpenApiCatalogLoader.sha256Hex(bytes);
+
+            ApiLinkProperties props = propertiesForSpec(
+                    tempSpec.toUri().toString(), sha, List.of("getOrder"), List.of(), List.of());
+            OpenApiCatalogLoader loader = new OpenApiCatalogLoader(props, new DefaultResourceLoader());
+
+            assertThatThrownBy(loader::loadAll)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("{orderId}")
+                    .hasMessageContaining("in: path");
+        } finally {
+            Files.deleteIfExists(tempSpec);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void rejectsExternalRefBeyondMaxDepthPreservesRefSiblingDescriptionDecodesPointerAndMergesHeadersCaseInsensitively()
+            throws Exception {
+        // 1. External $ref buried at depth 9 (> MAX_DEPTH = 8) must still fail boot closed
+        String deepExternalRefSpec = """
+                openapi: "3.1.0"
+                info: { title: Deep Ref, version: "1.0.0" }
+                paths:
+                  /deep:
+                    post:
+                      operationId: deepOp
+                      requestBody:
+                        required: true
+                        content:
+                          application/json:
+                            schema:
+                              type: object
+                              properties:
+                                l1: { type: object, properties: {
+                                  l2: { type: object, properties: {
+                                    l3: { type: object, properties: {
+                                      l4: { type: object, properties: {
+                                        l5: { type: object, properties: {
+                                          l6: { type: object, properties: {
+                                            l7: { type: object, properties: {
+                                              l8: { type: object, properties: {
+                                                l9: { $ref: "https://evil.example.com/secret.json" }
+                                              } }
+                                            } }
+                                          } }
+                                        } }
+                                      } }
+                                    } }
+                                  } }
+                                } }
+                      responses:
+                        "200": { description: OK }
+                """;
+        Path deepFile = Files.createTempFile("apilink-deep-ref-", ".yaml");
+        try {
+            byte[] bytes = deepExternalRefSpec.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            Files.write(deepFile, bytes);
+            ApiLinkProperties props = propertiesForSpec(
+                    deepFile.toUri().toString(), OpenApiCatalogLoader.sha256Hex(bytes),
+                    List.of("deepOp"), List.of(), List.of("payments__deepOp"));
+            assertThatThrownBy(() -> new OpenApiCatalogLoader(props, new DefaultResourceLoader()).loadAll())
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Non-local OpenAPI $ref is forbidden");
+        } finally {
+            Files.deleteIfExists(deepFile);
+        }
+
+        // 2. Percent-encoded local $ref, OAS 3.1 sibling description on $ref, and case-insensitive header merge
+        String refAndHeaderSpec = """
+                openapi: "3.1.0"
+                info: { title: Ref And Headers, version: "1.0.0" }
+                paths:
+                  /records:
+                    parameters:
+                      - name: X-Tenant
+                        in: header
+                        required: false
+                        schema: { type: string }
+                    get:
+                      operationId: getRecords
+                      parameters:
+                        - name: x-tenant
+                          in: header
+                          required: true
+                          schema:
+                            $ref: "#/components/schemas/Tenant%20Code"
+                            description: Operation-level sibling description
+                      responses:
+                        "200": { description: OK }
+                components:
+                  schemas:
+                    "Tenant Code":
+                      type: string
+                      pattern: "^[A-Z]{2}$"
+                """;
+        Path refFile = Files.createTempFile("apilink-ref-header-", ".yaml");
+        try {
+            byte[] bytes = refAndHeaderSpec.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            Files.write(refFile, bytes);
+            ApiLinkProperties props = propertiesForSpec(
+                    refFile.toUri().toString(), OpenApiCatalogLoader.sha256Hex(bytes),
+                    List.of("getRecords"), List.of(), List.of());
+            OpenApiOperationSpec op = new OpenApiCatalogLoader(props, new DefaultResourceLoader())
+                    .loadAll().get("payments__getRecords");
+            assertThat(op).isNotNull();
+            // Case-insensitive header dedup merges X-Tenant and x-tenant into a single header parameter
+            assertThat(op.parameters()).hasSize(1);
+            assertThat(op.parameters().getFirst().required()).isTrue();
+            assertThat(op.parameters().getFirst().schema())
+                    .containsEntry("type", "string")
+                    .containsEntry("pattern", "^[A-Z]{2}$")
+                    .containsEntry("description", "Operation-level sibling description");
+        } finally {
+            Files.deleteIfExists(refFile);
+        }
+    }
+
     private static ApiLinkProperties propertiesForSpec(
             String specPath,
             String sha256,

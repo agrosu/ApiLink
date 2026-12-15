@@ -234,8 +234,22 @@ class PiiRedactorAndTruncatorTest {
         // Excluded field whose string value actually contains PII -> RE2J value scanner must STILL redact the email!
         root.put("nextPageToken", "cursor with leak alice@example.com");
 
-        // True PII fields using camelCase, snake_case, and exact names that MUST still be redacted
+        // True PII fields using camelCase, snake_case, plurals, digit suffixes, and exact names that MUST be redacted
         root.put("access_token", "ya29.secret");
+        root.put("accessTokens", "tok-list");
+        root.put("refreshTokens", "ref-list");
+        root.put("emails", "a@example.com");
+        root.put("phones", "555-000-1111");
+        root.put("passwords", "pw-1");
+        root.put("secrets", "sec-1");
+        root.put("clientSecrets", "cli-sec");
+        root.put("user_secrets", "usr-sec");
+        root.put("ssns", "000-11-2222");
+        root.put("authorizations", "auth-blob");
+        root.put("phone1", "555-222-3333");
+        root.put("email1", "first@example.com");
+        root.put("password1", "pw1");
+        root.put("oauth2token", "oa2-tok");
         root.put("userEmail", "bob@example.com");
         root.put("customer_phone", "555-111-2222");
         root.put("passwordHash", "$2a$10$hash");
@@ -266,12 +280,182 @@ class PiiRedactorAndTruncatorTest {
 
         // True PII fields redacted completely
         assertThat(out.get("access_token").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("accessTokens").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("refreshTokens").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("emails").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("phones").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("passwords").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("secrets").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("clientSecrets").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("user_secrets").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("ssns").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("authorizations").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("phone1").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("email1").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("password1").asString()).isEqualTo("[REDACTED]");
+        assertThat(out.get("oauth2token").asString()).isEqualTo("[REDACTED]");
         assertThat(out.get("userEmail").asString()).isEqualTo("[REDACTED]");
         assertThat(out.get("customer_phone").asString()).isEqualTo("[REDACTED]");
         assertThat(out.get("passwordHash").asString()).isEqualTo("[REDACTED]");
         assertThat(out.get("clientSecret").asString()).isEqualTo("[REDACTED]");
         assertThat(out.get("ssn").asString()).isEqualTo("[REDACTED]");
         assertThat(out.get("authorization").asString()).isEqualTo("[REDACTED]");
+    }
+
+    @Test
+    void redactsE164PhoneNumbersWithoutFalsePositivesOnTimezoneOffsetsOrOverlongDigits() {
+        ObjectNode root = objectMapper.createObjectNode();
+        root.put("contactUs", "Call +14155552671 or UK +447911123456 or tel:+33123456789");
+        root.put("timestamp", "2026-12-15T12:00:00+0530");
+        root.put("longId", "+12345678901234567890");
+
+        JsonNode out = redactor.redact(root).node();
+
+        assertThat(out.get("contactUs").asString())
+                .isEqualTo("Call [REDACTED] or UK [REDACTED] or tel:[REDACTED]")
+                .doesNotContain("+14155552671")
+                .doesNotContain("+447911123456")
+                .doesNotContain("+33123456789");
+        assertThat(out.get("timestamp").asString()).isEqualTo("2026-12-15T12:00:00+0530");
+        assertThat(out.get("longId").asString()).isEqualTo("+12345678901234567890");
+    }
+
+    @Test
+    void redactsTruncatedTopLevelSensitiveArrayInsteadOfBypassingFieldNameRedaction() {
+        ObjectNode envelope = objectMapper.createObjectNode();
+        ArrayNode secrets = objectMapper.createArrayNode();
+        for (int i = 0; i < 600; i++) {
+            secrets.add("opaque-secret-value-" + i + "-" + "x".repeat(40));
+        }
+        envelope.set("secrets", secrets);
+        envelope.put("nextCursor", "cur_page_2");
+
+        // 1. Direct truncator + redactor check
+        int maxReturnBytes = 16_384;
+        JsonTruncator.TruncationOutcome outcome = truncator.truncate(envelope, maxReturnBytes);
+        assertThat(outcome.truncated()).isTrue();
+        assertThat(outcome.sourceField()).isEqualTo("secrets");
+
+        PiiRedactor.RedactionResult redacted = redactor.redact(outcome.node(), outcome.sourceField());
+        JsonNode redactedNode = redacted.node();
+        assertThat(redactedNode.get("data").asString()).isEqualTo("[REDACTED]");
+        assertThat(redactedNode.get("sourceField").asString()).isEqualTo("secrets");
+        assertThat(redactedNode.get("preservedFields").get("nextCursor").asString()).isEqualTo("cur_page_2");
+        assertThat(redacted.redactionCount()).isEqualTo(1);
+
+        // 2. End-to-end through ToolInvocationPipeline
+        byte[] payloadBytes = objectMapper.writeValueAsBytes(envelope);
+        ToolInvocationPipeline pipeline = pipelineReturning(200, payloadBytes);
+        ExecutionContext ctx = new ExecutionContext("default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
+        InvocationResult result = pipeline.invoke(new ToolCall("shop__ack", "shop", Map.of(), ctx));
+
+        assertThat(result).isInstanceOf(InvocationResult.Completed.class);
+        InvocationResult.Completed completed = (InvocationResult.Completed) result;
+        assertThat(completed.truncated()).isTrue();
+        assertThat(completed.redactionCount()).isEqualTo(1);
+        assertThat(completed.jsonBody())
+                .doesNotContain("opaque-secret-value-")
+                .contains("\"data\":\"[REDACTED]\"")
+                .contains("\"nextCursor\":\"cur_page_2\"");
+    }
+
+    @Test
+    void sanitizesNon2xxJsonHtmlBisectedAndOversizedErrorBodiesWithoutLeakingSecrets() {
+        ExecutionContext ctx = new ExecutionContext("default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
+
+        // 1. JSON 400 echoing sensitive password/api_secret fields
+        byte[] jsonErr = "{\"error\":\"invalid_credentials\",\"password\":\"superSecret123\",\"api_secret\":\"sk_live_999\"}"
+                .getBytes(StandardCharsets.UTF_8);
+        InvocationResult jsonRes = pipelineReturning(400, jsonErr)
+                .invoke(new ToolCall("shop__ack", "shop", Map.of(), ctx));
+        assertThat(jsonRes).isInstanceOf(InvocationResult.Denied.class);
+        String jsonMsg = ((InvocationResult.Denied) jsonRes).message();
+        assertThat(jsonMsg)
+                .startsWith("Upstream returned HTTP 400:")
+                .contains("[REDACTED]")
+                .doesNotContain("superSecret123")
+                .doesNotContain("sk_live_999");
+
+        // 2. HTML error page with >1200 bytes of tags before an email (previously bisected at 1024 bytes)
+        String htmlPage = "<html><head><meta name=\"pad\" content=\"" + "a".repeat(1200)
+                + "\"></head><body>Failure for alice.smith@example.com</body></html>";
+        InvocationResult htmlRes = pipelineReturning(500, htmlPage.getBytes(StandardCharsets.UTF_8))
+                .invoke(new ToolCall("shop__ack", "shop", Map.of(), ctx));
+        String htmlMsg = ((InvocationResult.Denied) htmlRes).message();
+        assertThat(htmlMsg)
+                .contains("Failure for [REDACTED]")
+                .doesNotContain("alice.smith")
+                .doesNotContain("example.com");
+
+        // 3. Large text body with an email straddling the 16 KiB sample boundary -> bisected fragment dropped
+        String largeText = "<html><head><meta name=\"p\" content=\"" + "x".repeat(16_340)
+                + "\"></head><body>user " + "secret.user@corp.example.com" + " failed</body></html>";
+        InvocationResult largeRes = pipelineReturning(502, largeText.getBytes(StandardCharsets.UTF_8))
+                .invoke(new ToolCall("shop__ack", "shop", Map.of(), ctx));
+        String largeMsg = ((InvocationResult.Denied) largeRes).message();
+        assertThat(largeMsg)
+                .doesNotContain("secret.user")
+                .doesNotContain("corp.example");
+
+        // 4. Oversized (>64 KiB) JSON error fails closed to status-only prefix
+        String hugeJson = "{\"password\":\"leak-me\",\"blob\":\"" + "z".repeat(70_000) + "\"}";
+        InvocationResult hugeJsonRes = pipelineReturning(500, hugeJson.getBytes(StandardCharsets.UTF_8))
+                .invoke(new ToolCall("shop__ack", "shop", Map.of(), ctx));
+        assertThat(((InvocationResult.Denied) hugeJsonRes).message()).isEqualTo("Upstream returned HTTP 500");
+
+        // 5. Surrogate pair (emoji) at the 256-char summary boundary does not produce unpaired high surrogate
+        String emojiMsg = "E".repeat(226) + "\uD83D\uDE80" + "tail-overflow";
+        InvocationResult emojiRes = pipelineReturning(400, emojiMsg.getBytes(StandardCharsets.UTF_8))
+                .invoke(new ToolCall("shop__ack", "shop", Map.of(), ctx));
+        String truncatedEmoji = ((InvocationResult.Denied) emojiRes).message();
+        assertThat(truncatedEmoji.length()).isLessThanOrEqualTo(256);
+        for (int i = 0; i < truncatedEmoji.length(); i++) {
+            char c = truncatedEmoji.charAt(i);
+            if (Character.isHighSurrogate(c)) {
+                assertThat(i + 1).isLessThan(truncatedEmoji.length());
+                assertThat(Character.isLowSurrogate(truncatedEmoji.charAt(i + 1))).isTrue();
+            }
+        }
+    }
+
+    private ToolInvocationPipeline pipelineReturning(int statusCode, byte[] rawBody) {
+        OpenApiOperationSpec op = new OpenApiOperationSpec(
+                "shop__ack",
+                "shop",
+                "Ack",
+                "POST",
+                "/ack",
+                ActionType.WRITE,
+                List.of(),
+                null,
+                false,
+                Map.of("type", "object", "additionalProperties", false, "properties", Map.of())
+        );
+
+        OpenApiConnector mockConnector = mock(OpenApiConnector.class);
+        when(mockConnector.activeToolNames()).thenReturn(java.util.Set.of("shop__ack"));
+        when(mockConnector.findOperation("shop__ack")).thenReturn(java.util.Optional.of(op));
+        when(mockConnector.execute(any(), any())).thenReturn(
+                new ToolExecutionOutput(statusCode, rawBody, "application/json", "req-test", OptionalLong.empty())
+        );
+
+        CredentialProvider mockCreds = mock(CredentialProvider.class);
+        when(mockCreds.resolve(any())).thenReturn(
+                new CredentialProvider.ResolvedCredential("Authorization", "Bearer tok", OptionalLong.empty())
+        );
+
+        ApiLinkProperties props = new ApiLinkProperties(
+                1, null, null, ApiLinkProperties.DefaultsProperties.standard(), Map.of());
+        return new ToolInvocationPipeline(
+                props,
+                mockConnector,
+                new Bucket4jRateLimiter(props),
+                mockCreds,
+                truncator,
+                redactor,
+                new AuditLogger(new SimpleMeterRegistry()),
+                objectMapper
+        );
     }
 
     @Test
@@ -391,5 +575,114 @@ class PiiRedactorAndTruncatorTest {
         }
         assertThat(bounded.estimatedReadBucketCount()).isLessThanOrEqualTo(50L);
         assertThat(bounded.estimatedWriteBucketCount()).isLessThanOrEqualTo(50L);
+    }
+
+    @Test
+    void disambiguatesCollidingRedactedObjectKeysInsteadOfSilentlyOverwritingValues() {
+        ObjectNode root = objectMapper.createObjectNode();
+        root.put("alice@example.com", "val-alice");
+        root.put("bob@example.com", "val-bob");
+        root.put("[REDACTED]", "val-literal");
+
+        JsonNode out = redactor.redact(root).node();
+
+        assertThat(out.size()).isEqualTo(3);
+        assertThat(out.get("[REDACTED]").asString()).isEqualTo("val-alice");
+        assertThat(out.get("[REDACTED]_2").asString()).isEqualTo("val-bob");
+        assertThat(out.get("[REDACTED]_3").asString()).isEqualTo("val-literal");
+    }
+
+    @Test
+    void pipelineReportsTruncatedTrueWhenPostRedactionExpansionTriggersEnforceFinalBudget() {
+        // Build an array under the 90% pre-redaction threshold (24576 * 0.90 = 22118) whose redaction
+        // expands short "email":"a" values to "[REDACTED]" (+9 bytes each), pushing it over 24576 bytes!
+        ObjectNode envelope = objectMapper.createObjectNode();
+        ArrayNode items = objectMapper.createArrayNode();
+        for (int i = 0; i < 820; i++) {
+            ObjectNode row = objectMapper.createObjectNode();
+            row.put("i", i);
+            row.put("email", "a");
+            items.add(row);
+        }
+        envelope.set("items", items);
+        byte[] rawBytes = objectMapper.writeValueAsBytes(envelope);
+        // Verify precondition: fits in pre-redaction 90% budget (<= 22118), expands past 24576 after redaction
+        assertThat(rawBytes.length).isLessThanOrEqualTo(22_118);
+
+        ToolInvocationPipeline pipeline = pipelineReturning(200, rawBytes);
+        ExecutionContext ctx = new ExecutionContext("default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
+        InvocationResult result = pipeline.invoke(new ToolCall("shop__ack", "shop", Map.of(), ctx));
+
+        assertThat(result).isInstanceOf(InvocationResult.Completed.class);
+        InvocationResult.Completed completed = (InvocationResult.Completed) result;
+        assertThat(completed.truncated()).isTrue();
+        assertThat(completed.jsonBody().getBytes(StandardCharsets.UTF_8).length).isLessThanOrEqualTo(24_576);
+        assertThat(completed.jsonBody()).contains("\"truncated\":true").contains("\"sourceField\":\"items\"");
+    }
+
+    @Test
+    void preservesBoundedScalarSiblingsInLinearTimeAcrossThousandsOfFields() {
+        ObjectNode envelope = objectMapper.createObjectNode();
+        ArrayNode items = objectMapper.createArrayNode();
+        for (int i = 0; i < 60; i++) {
+            items.add("x".repeat(400));
+        }
+        envelope.set("items", items);
+        for (int i = 0; i < 3_000; i++) {
+            envelope.put("k" + i, "val-" + i);
+        }
+
+        long startNanos = System.nanoTime();
+        JsonTruncator.TruncationOutcome outcome = truncator.truncate(envelope, 16_384);
+        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+
+        assertThat(outcome.truncated()).isTrue();
+        JsonNode preserved = outcome.node().get("preservedFields");
+        assertThat(preserved).isNotNull();
+        assertThat(objectMapper.writeValueAsBytes(preserved).length)
+                .isLessThanOrEqualTo(JsonTruncator.MAX_PRESERVED_FIELDS_BYTES);
+        assertThat(elapsedMs).isLessThan(200L);
+    }
+
+    @Test
+    void spiRecordsWithByteArraysImplementValueEqualityAndCleanToString() {
+        org.arrowcast.apilink.spi.TokenCipher.EncryptedPayload p1 =
+                new org.arrowcast.apilink.spi.TokenCipher.EncryptedPayload("v1", new byte[] { 1, 2, 3 }, new byte[] { 4, 5 });
+        org.arrowcast.apilink.spi.TokenCipher.EncryptedPayload p2 =
+                new org.arrowcast.apilink.spi.TokenCipher.EncryptedPayload("v1", new byte[] { 1, 2, 3 }, new byte[] { 4, 5 });
+        assertThat(p1).isEqualTo(p2).hasSameHashCodeAs(p2);
+
+        ToolExecutionOutput o1 = new ToolExecutionOutput(200, "hello".getBytes(StandardCharsets.UTF_8), "application/json", "r1", OptionalLong.empty());
+        ToolExecutionOutput o2 = new ToolExecutionOutput(200, "hello".getBytes(StandardCharsets.UTF_8), "application/json", "r1", OptionalLong.empty());
+        assertThat(o1).isEqualTo(o2).hasSameHashCodeAs(o2);
+        assertThat(o1.toString()).contains("rawBodyBytes=5B").doesNotContain("[B@");
+
+        // ToolCall.toString() must never print raw argument values
+        ExecutionContext ctx = new ExecutionContext("default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
+        ToolCall sensitiveCall = new ToolCall("shop__pay", "shop", Map.of("body", Map.of("password", "topSecret999")), ctx);
+        assertThat(sensitiveCall.toString())
+                .contains("argumentKeys=[body]")
+                .doesNotContain("topSecret999");
+
+        // Bucket4jRateLimiter wires custom TimeMeter into Caffeine eviction ticker
+        java.util.concurrent.atomic.AtomicLong fakeTimeNanos = new java.util.concurrent.atomic.AtomicLong(1_000_000_000L);
+        TimeMeter fakeMeter = new TimeMeter() {
+            @Override
+            public long currentTimeNanos() {
+                return fakeTimeNanos.get();
+            }
+
+            @Override
+            public boolean isWallClockBased() {
+                return false;
+            }
+        };
+        Bucket4jRateLimiter timedLimiter = new Bucket4jRateLimiter(
+                new ApiLinkProperties.RateLimitProperties(10, 2, 3), fakeMeter);
+        assertThat(timedLimiter.tryConsume(new OwnerServiceKey("owner-ttl", "shop"), ActionType.READ).allowed()).isTrue();
+        assertThat(timedLimiter.estimatedReadBucketCount()).isEqualTo(1L);
+        // Advance custom TimeMeter beyond 2-hour expireAfterAccess window
+        fakeTimeNanos.addAndGet(Bucket4jRateLimiter.BUCKET_EXPIRE_AFTER_ACCESS.plusMinutes(5).toNanos());
+        assertThat(timedLimiter.estimatedReadBucketCount()).isZero();
     }
 }

@@ -49,6 +49,8 @@ import tools.jackson.databind.ObjectMapper;
 public class ToolInvocationPipeline {
 
     private static final int MAX_ERROR_SUMMARY_CHARS = 256;
+    private static final int MAX_ERROR_BODY_SAMPLE_BYTES = 16_384;
+    private static final int MAX_ERROR_JSON_PARSE_BYTES = 65_536;
     private static final Pattern HTML_TAG_PATTERN = Pattern.compile("<[^>]+>");
     private static final Pattern CONTROL_OR_WHITESPACE = Pattern.compile("[\\p{Cntrl}\\s]+");
 
@@ -349,11 +351,13 @@ public class ToolInvocationPipeline {
         int maxReturnBytes = properties.defaults().maxResponseReturnBytes();
         JsonTruncator.TruncationOutcome truncationOutcome;
         PiiRedactor.RedactionResult redactionResult;
-        String finalJson;
+        JsonTruncator.FinalBudgetResult finalBudget;
         try {
             truncationOutcome = jsonTruncator.truncate(parsed, maxReturnBytes);
-            redactionResult = piiRedactor.redact(truncationOutcome.node());
-            finalJson = jsonTruncator.enforceFinalBudget(
+            redactionResult = piiRedactor.redact(
+                    truncationOutcome.node(),
+                    truncationOutcome.truncated() ? truncationOutcome.sourceField() : null);
+            finalBudget = jsonTruncator.enforceFinalBudgetWithStatus(
                     redactionResult.node(), truncationOutcome.truncated(), maxReturnBytes);
         } catch (ApiLinkException ex) {
             auditLogger.logToolResult(ctx, spec.serviceId(), spec.toolName(), spec.pathTemplate(),
@@ -372,13 +376,14 @@ public class ToolInvocationPipeline {
             );
         }
 
+        String finalJson = finalBudget.json();
         int finalBytes = finalJson.getBytes(StandardCharsets.UTF_8).length;
         auditLogger.logToolResult(ctx, spec.serviceId(), spec.toolName(), spec.pathTemplate(),
                 spec.actionType(), spec.httpMethod(), "ALLOWED",
                 upstreamReqId, status, elapsedMs(startNanos), upstreamMs,
-                redactionResult.redactionCount(), truncationOutcome.truncated(), finalBytes);
+                redactionResult.redactionCount(), finalBudget.truncated(), finalBytes);
 
-        return new InvocationResult.Completed(finalJson, truncationOutcome.truncated(), redactionResult.redactionCount());
+        return new InvocationResult.Completed(finalJson, finalBudget.truncated(), redactionResult.redactionCount());
     }
 
     private String buildSanitizedErrorSummary(int status, byte[] rawBody) {
@@ -386,19 +391,101 @@ public class ToolInvocationPipeline {
         if (rawBody == null || rawBody.length == 0) {
             return prefix;
         }
-        int sampleLen = Math.min(rawBody.length, 1024);
+        if (looksLikeJson(rawBody)) {
+            if (rawBody.length > MAX_ERROR_JSON_PARSE_BYTES) {
+                return prefix;
+            }
+            JsonNode parsedError = null;
+            try {
+                parsedError = objectMapper.readTree(rawBody);
+            } catch (RuntimeException ignored) {
+                // Not valid JSON despite leading '{' or '[' — fall through to text/HTML sanitization
+            }
+            if (parsedError != null && !parsedError.isMissingNode()) {
+                PiiRedactor.RedactionResult redactedJson = piiRedactor.redact(parsedError);
+                String compact = objectMapper.writeValueAsString(redactedJson.node());
+                String cleaned = CONTROL_OR_WHITESPACE.matcher(compact).replaceAll(" ").trim();
+                if (cleaned.isEmpty()) {
+                    return prefix;
+                }
+                return truncateUtf16Safe(prefix + ": " + cleaned, MAX_ERROR_SUMMARY_CHARS);
+            }
+        }
+
+        int sampleLen = utf8SafePrefixLength(rawBody, Math.min(rawBody.length, MAX_ERROR_BODY_SAMPLE_BYTES));
+        boolean clipped = sampleLen < rawBody.length;
         String raw = new String(rawBody, 0, sampleLen, StandardCharsets.UTF_8);
+        if (clipped) {
+            raw = dropTrailingIncompleteFragment(raw);
+            if (raw.isEmpty()) {
+                return prefix;
+            }
+        }
         String stripped = HTML_TAG_PATTERN.matcher(raw).replaceAll(" ");
         stripped = CONTROL_OR_WHITESPACE.matcher(stripped).replaceAll(" ").trim();
         if (stripped.isEmpty()) {
             return prefix;
         }
         String redacted = piiRedactor.redactText(stripped);
-        String combined = prefix + ": " + redacted;
-        if (combined.length() > MAX_ERROR_SUMMARY_CHARS) {
-            return combined.substring(0, MAX_ERROR_SUMMARY_CHARS - 3) + "...";
+        return truncateUtf16Safe(prefix + ": " + redacted, MAX_ERROR_SUMMARY_CHARS);
+    }
+
+    private static boolean looksLikeJson(byte[] rawBody) {
+        for (byte b : rawBody) {
+            if (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+                continue;
+            }
+            return b == '{' || b == '[';
         }
-        return combined;
+        return false;
+    }
+
+    private static int utf8SafePrefixLength(byte[] bytes, int maxLen) {
+        if (maxLen <= 0 || maxLen >= bytes.length) {
+            return Math.max(0, maxLen);
+        }
+        // Only trim if the byte immediately after maxLen is a UTF-8 continuation byte (10xxxxxx)
+        if ((bytes[maxLen] & 0xC0) != 0x80) {
+            return maxLen;
+        }
+        int len = maxLen;
+        int stepped = 0;
+        while (len > 0 && stepped < 3 && (bytes[len - 1] & 0xC0) == 0x80) {
+            len--;
+            stepped++;
+        }
+        if (len > 0 && (bytes[len - 1] & 0xC0) == 0xC0) {
+            len--;
+        }
+        return len;
+    }
+
+    private static String dropTrailingIncompleteFragment(String sampled) {
+        String trimmed = sampled;
+        int lastOpenTag = trimmed.lastIndexOf('<');
+        int lastCloseTag = trimmed.lastIndexOf('>');
+        if (lastOpenTag > lastCloseTag) {
+            return trimmed.substring(0, lastOpenTag);
+        }
+        int cut = trimmed.length() - 1;
+        while (cut >= 0 && !Character.isWhitespace(trimmed.charAt(cut)) && trimmed.charAt(cut) != '>') {
+            cut--;
+        }
+        if (cut < 0) {
+            return "";
+        }
+        return trimmed.charAt(cut) == '>' ? trimmed.substring(0, cut + 1) : trimmed.substring(0, cut);
+    }
+
+    private static String truncateUtf16Safe(String value, int maxChars) {
+        if (value.length() <= maxChars) {
+            return value;
+        }
+        int end = Math.max(0, maxChars - 3);
+        if (end > 0 && Character.isHighSurrogate(value.charAt(end - 1))) {
+            end--;
+        }
+        return value.substring(0, end) + "...";
     }
 
     private static boolean isEffectivelyEmpty(byte[] bytes) {

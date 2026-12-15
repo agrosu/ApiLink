@@ -153,7 +153,8 @@ public record ApiLinkProperties(
         );
         public static final List<String> DEFAULT_EXCLUDE_FIELD_NAMES = List.of(
                 "nextPageToken", "pageToken", "continuationToken", "cursorToken",
-                "tokenCount", "maxTokens", "emailVerified", "phoneVerified", "phoneType"
+                "tokenCount", "maxTokens", "emailVerified", "phoneVerified", "phoneType",
+                "authorizationsEnabled"
         );
         private static final List<String> DEFAULT_BUILT_IN_PATTERNS = List.of(
                 "email", "phone", "jwt", "bearer"

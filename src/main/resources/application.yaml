@@ -93,6 +93,7 @@ apilink:
         - emailVerified
         - phoneVerified
         - phoneType
+        - authorizationsEnabled
       built-in-patterns:
         - email
         - phone

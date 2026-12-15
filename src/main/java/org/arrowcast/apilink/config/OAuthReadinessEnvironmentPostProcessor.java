@@ -1,11 +1,14 @@
 package org.arrowcast.apilink.config;
 
-import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import org.springframework.boot.EnvironmentPostProcessor;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.context.config.ConfigDataEnvironmentPostProcessor;
+import org.springframework.boot.context.properties.bind.Bindable;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.core.Ordered;
 import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.MapPropertySource;
@@ -28,20 +31,42 @@ public final class OAuthReadinessEnvironmentPostProcessor implements Environment
 
     @Override
     public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
-        boolean oauthEnabled = Boolean.parseBoolean(environment.getProperty(OAUTH_ENABLED_PROPERTY, "false"));
+        Binder binder = Binder.get(environment);
+        boolean oauthEnabled;
+        try {
+            oauthEnabled = binder.bind(OAUTH_ENABLED_PROPERTY, Boolean.class).orElse(false);
+        } catch (RuntimeException ex) {
+            return;
+        }
         if (!oauthEnabled) {
             return;
         }
 
-        String existing = environment.getProperty(READINESS_INCLUDE_PROPERTY, "readinessState");
-        boolean alreadyIncludesDb = Arrays.stream(existing.split(","))
-                .map(String::trim)
-                .anyMatch("db"::equals);
-        String updated = alreadyIncludesDb
-                ? existing
-                : (existing.isBlank() ? "readinessState,db" : existing + ",db");
+        List<String> existing = binder
+                .bind(READINESS_INCLUDE_PROPERTY, Bindable.listOf(String.class))
+                .orElseGet(() -> List.of("readinessState"));
+        List<String> merged = new ArrayList<>();
+        boolean alreadyIncludesDb = false;
+        for (String entry : existing) {
+            if (entry == null || entry.isBlank()) {
+                continue;
+            }
+            String trimmed = entry.trim();
+            if ("db".equals(trimmed)) {
+                alreadyIncludesDb = true;
+            }
+            if (!merged.contains(trimmed)) {
+                merged.add(trimmed);
+            }
+        }
+        if (merged.isEmpty()) {
+            merged.add("readinessState");
+        }
+        if (!alreadyIncludesDb) {
+            merged.add("db");
+        }
 
         environment.getPropertySources().addFirst(
-                new MapPropertySource(PROPERTY_SOURCE_NAME, Map.of(READINESS_INCLUDE_PROPERTY, updated)));
+                new MapPropertySource(PROPERTY_SOURCE_NAME, Map.of(READINESS_INCLUDE_PROPERTY, String.join(",", merged))));
     }
 }

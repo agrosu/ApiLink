@@ -93,10 +93,52 @@ class ApiLinkConfigValidatorTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("must not be blank");
 
+        ApiLinkProperties paddedToken = new ApiLinkProperties(
+                1,
+                new ApiLinkProperties.SecurityProperties(List.of(" " + MCP_TOKEN + "\n"), List.of(ADMIN_TOKEN), 65536, List.of()),
+                base.oauth(), base.defaults(), base.services()
+        );
+        assertThatThrownBy(() -> validator(paddedToken).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("must not contain whitespace or control characters");
+
         MockEnvironment localEnv = new MockEnvironment();
         localEnv.setActiveProfiles("local");
         assertThatCode(() -> new ApiLinkConfigValidator(shortToken, localEnv).validate())
                 .doesNotThrowAnyException();
+        assertThatThrownBy(() -> new ApiLinkConfigValidator(paddedToken, localEnv).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("whitespace");
+    }
+
+    @Test
+    void earlyOAuthBootHooksUseSpringBinderAndPreserveYamlReadinessList() {
+        // 1. OAuthAutoConfigurationImportFilter recognizes Binder boolean coercions ("yes", " true ")
+        MockEnvironment yesEnv = new MockEnvironment().withProperty("apilink.oauth.enabled", "yes");
+        OAuthAutoConfigurationImportFilter filter = new OAuthAutoConfigurationImportFilter();
+        filter.setEnvironment(yesEnv);
+        boolean[] matchesYes = filter.match(
+                new String[] { "org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration" }, null);
+        assertThat(matchesYes).containsExactly(true);
+
+        MockEnvironment paddedTrueEnv = new MockEnvironment().withProperty("apilink.oauth.enabled", " true ");
+        filter.setEnvironment(paddedTrueEnv);
+        boolean[] matchesPadded = filter.match(
+                new String[] { "org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration" }, null);
+        assertThat(matchesPadded).containsExactly(true);
+
+        // 2. OAuthReadinessEnvironmentPostProcessor preserves indexed YAML list entries when appending db
+        MockEnvironment listEnv = new MockEnvironment()
+                .withProperty("apilink.oauth.enabled", "yes")
+                .withProperty("management.endpoint.health.group.readiness.include[0]", "readinessState")
+                .withProperty("management.endpoint.health.group.readiness.include[1]", "diskSpace");
+        new OAuthReadinessEnvironmentPostProcessor().postProcessEnvironment(listEnv, null);
+
+        List<String> boundInclude = org.springframework.boot.context.properties.bind.Binder.get(listEnv)
+                .bind("management.endpoint.health.group.readiness.include",
+                        org.springframework.boot.context.properties.bind.Bindable.listOf(String.class))
+                .orElse(List.of());
+        assertThat(boundInclude).containsExactly("readinessState", "diskSpace", "db");
     }
 
     @Test
@@ -249,6 +291,36 @@ class ApiLinkConfigValidatorTest {
         assertThatThrownBy(() -> validator(rawIpBaseUrl).validate())
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("raw IP literal");
+
+        ApiLinkProperties shorthandIpBaseUrl = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
+                valid.specPath(), valid.specSha256(), "https://0x7f.0.0.1",
+                List.of("0x7f.0.0.1"), null, null, valid.auth(), valid.expose()));
+        assertThatThrownBy(() -> validator(shorthandIpBaseUrl).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("raw IP literal");
+
+        ApiLinkProperties queryBaseUrl = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
+                valid.specPath(), valid.specSha256(), "https://api.inventory.example.com/v1?env=prod",
+                valid.allowedHosts(), null, null, valid.auth(), valid.expose()));
+        assertThatThrownBy(() -> validator(queryBaseUrl).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("must not contain query parameters or fragments");
+
+        ApiLinkProperties fragmentBaseUrl = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
+                valid.specPath(), valid.specSha256(), "https://api.inventory.example.com/v1#section",
+                valid.allowedHosts(), null, null, valid.auth(), valid.expose()));
+        assertThatThrownBy(() -> validator(fragmentBaseUrl).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("must not contain query parameters or fragments");
+
+        // Local profile: unbracketed "::1" in allowed-hosts matches bracketed "http://[::1]:18089"
+        ApiLinkProperties localIpv6 = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
+                valid.specPath(), valid.specSha256(), "http://[::1]:18089",
+                List.of("::1"), null, null, valid.auth(), valid.expose()));
+        MockEnvironment localEnv = new MockEnvironment();
+        localEnv.setActiveProfiles("local");
+        assertThatCode(() -> new ApiLinkConfigValidator(localIpv6, localEnv).validate())
+                .doesNotThrowAnyException();
 
         ApiLinkProperties emptyOps = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
                 valid.specPath(), valid.specSha256(), valid.baseUrl(),

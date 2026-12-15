@@ -6,7 +6,6 @@ import java.util.Collection;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.springframework.http.HttpRequest;
@@ -20,9 +19,6 @@ import org.springframework.http.client.ClientHttpResponse;
  * URI userinfo, and enforcing exact hostname membership in {@code service.allowed-hosts}.
  */
 public final class AllowedHostsInterceptor implements ClientHttpRequestInterceptor {
-
-    private static final Pattern IPV4_LITERAL_PATTERN = Pattern.compile("^\\d{1,3}(\\.\\d{1,3}){3}$");
-    private static final Pattern NUMERIC_OR_HEX_HOST_PATTERN = Pattern.compile("^(?:\\d+|0[xX][0-9a-fA-F]+)$");
 
     private final String serviceId;
     private final Set<String> allowedHosts;
@@ -40,7 +36,7 @@ public final class AllowedHostsInterceptor implements ClientHttpRequestIntercept
         this.serviceId = serviceId;
         this.allowedHosts = allowedHosts.stream()
                 .filter(Objects::nonNull)
-                .map(h -> h.trim().toLowerCase(Locale.ROOT))
+                .map(SsrfIpValidator::normalizeHostForMatch)
                 .filter(h -> !h.isEmpty())
                 .collect(Collectors.toUnmodifiableSet());
         this.allowLocalHttpAndIpLiterals = allowLocalHttpAndIpLiterals;
@@ -76,8 +72,8 @@ public final class AllowedHostsInterceptor implements ClientHttpRequestIntercept
             throw new SsrfBlockedException(
                     "Outbound URI missing host for service '" + serviceId + "'");
         }
-        String host = rawHost.toLowerCase(Locale.ROOT);
-        if (!allowLocalHttpAndIpLiterals && isRawIpLiteral(host)) {
+        String host = SsrfIpValidator.normalizeHostForMatch(rawHost);
+        if (!allowLocalHttpAndIpLiterals && SsrfIpValidator.isRawIpLiteral(host)) {
             throw new SsrfBlockedException(
                     "Raw IP literal destination denied for service '" + serviceId + "'");
         }
@@ -85,13 +81,5 @@ public final class AllowedHostsInterceptor implements ClientHttpRequestIntercept
             throw new SsrfBlockedException(
                     "Host '" + host + "' is not in allowed-hosts for service '" + serviceId + "'");
         }
-    }
-
-    private static boolean isRawIpLiteral(String host) {
-        if (host.startsWith("[") || host.contains(":")) {
-            return true;
-        }
-        return IPV4_LITERAL_PATTERN.matcher(host).matches()
-                || NUMERIC_OR_HEX_HOST_PATTERN.matcher(host).matches();
     }
 }
