@@ -287,6 +287,256 @@ class OpenApiCatalogLoaderTest {
         assertThat(catalog.keySet()).containsExactly("catalog__getCategory");
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void preservesMultiBranchOneOfAndAnyOfUnionsAndValidatesThroughPipeline() throws Exception {
+        String unionYaml = """
+                openapi: "3.1.0"
+                info:
+                  title: Payments Union Spec
+                  version: "1.0.0"
+                paths:
+                  /payments:
+                    post:
+                      operationId: createPayment
+                      summary: Create payment with union payment method
+                      requestBody:
+                        required: true
+                        content:
+                          application/json:
+                            schema:
+                              type: object
+                              required: [method, metadata]
+                              properties:
+                                method:
+                                  oneOf:
+                                    - $ref: "#/components/schemas/CardPayment"
+                                    - $ref: "#/components/schemas/BankPayment"
+                                  discriminator:
+                                    propertyName: type
+                                metadata:
+                                  anyOf:
+                                    - type: string
+                                    - type: integer
+                                oversizedUnion:
+                                  oneOf:
+                                    - type: object
+                                      properties: { a: { type: string } }
+                                    - type: object
+                                      properties: { b: { type: string } }
+                                    - type: object
+                                      properties: { c: { type: string } }
+                                    - type: object
+                                      properties: { d: { type: string } }
+                                    - type: object
+                                      properties: { e: { type: string } }
+                                    - type: object
+                                      properties: { f: { type: string } }
+                                    - type: object
+                                      properties: { g: { type: string } }
+                                    - type: object
+                                      properties: { h: { type: string } }
+                                    - type: object
+                                      properties: { i: { type: string } }
+                      responses:
+                        "200":
+                          description: OK
+                components:
+                  schemas:
+                    CardPayment:
+                      type: object
+                      additionalProperties: false
+                      required: [type, last4]
+                      properties:
+                        type:
+                          type: string
+                          enum: ["card"]
+                        last4:
+                          type: string
+                    BankPayment:
+                      type: object
+                      additionalProperties: false
+                      required: [type, routingNumber]
+                      properties:
+                        type:
+                          type: string
+                          enum: ["bank"]
+                        routingNumber:
+                          type: string
+                """;
+        Path tempSpec = Files.createTempFile("apilink-union-spec-", ".yaml");
+        try {
+            byte[] bytes = unionYaml.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            Files.write(tempSpec, bytes);
+            String sha = OpenApiCatalogLoader.sha256Hex(bytes);
+
+            Logger compactorLogger = (Logger) LoggerFactory.getLogger(SelectiveSchemaCompactor.class);
+            ListAppender<ILoggingEvent> appender = new ListAppender<>();
+            appender.start();
+            compactorLogger.addAppender(appender);
+            try {
+                ApiLinkProperties props = propertiesForSpec(
+                        tempSpec.toUri().toString(),
+                        sha,
+                        List.of("createPayment"),
+                        List.of(),
+                        List.of("payments__createPayment")
+                );
+                OpenApiCatalogLoader loader = new OpenApiCatalogLoader(props, new DefaultResourceLoader());
+                Map<String, OpenApiOperationSpec> catalog = loader.loadAll();
+
+                OpenApiOperationSpec op = catalog.get("payments__createPayment");
+                assertThat(op).isNotNull();
+
+                Map<String, Object> body = (Map<String, Object>)
+                        ((Map<String, Object>) op.inputJsonSchema().get("properties")).get("body");
+                Map<String, Object> bodyProps = (Map<String, Object>) body.get("properties");
+
+                // 1. Two-branch oneOf preserved with discriminator.propertyName
+                Map<String, Object> methodSchema = (Map<String, Object>) bodyProps.get("method");
+                assertThat(methodSchema).containsKey("oneOf").containsKey("discriminator");
+                assertThat((List<Map<String, Object>>) methodSchema.get("oneOf")).hasSize(2);
+                assertThat((Map<String, Object>) methodSchema.get("discriminator"))
+                        .containsEntry("propertyName", "type");
+
+                // 2. Two-branch anyOf preserved
+                Map<String, Object> metadataSchema = (Map<String, Object>) bodyProps.get("metadata");
+                assertThat(metadataSchema).containsKey("anyOf");
+                assertThat((List<Map<String, Object>>) metadataSchema.get("anyOf")).hasSize(2);
+
+                // 3. >8 branches falls back to {"type": "object"} with structured WARN containing tool_name and field_path
+                Map<String, Object> oversizedSchema = (Map<String, Object>) bodyProps.get("oversizedUnion");
+                assertThat(oversizedSchema).containsExactly(Map.entry("type", "object"));
+                assertThat(appender.list).anySatisfy(event -> {
+                    assertThat(event.getLevel()).isEqualTo(Level.WARN);
+                    assertThat(event.getKeyValuePairs())
+                            .anyMatch(kv -> "tool_name".equals(kv.key)
+                                    && "payments__createPayment".equals(kv.value))
+                            .anyMatch(kv -> "field_path".equals(kv.key)
+                                    && String.valueOf(kv.value).contains("oversizedUnion"));
+                });
+
+                // 4. End-to-end ToolInvocationPipeline schema validation accepts valid Card/Bank and rejects invalid union
+                tools.jackson.databind.ObjectMapper mapper = new tools.jackson.databind.ObjectMapper();
+                OpenApiConnector mockConnector = org.mockito.Mockito.mock(OpenApiConnector.class);
+                org.mockito.Mockito.when(mockConnector.activeToolNames()).thenReturn(java.util.Set.of("payments__createPayment"));
+                org.mockito.Mockito.when(mockConnector.findOperation("payments__createPayment"))
+                        .thenReturn(java.util.Optional.of(op));
+                org.mockito.Mockito.when(mockConnector.execute(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                        .thenReturn(new org.arrowcast.apilink.spi.ToolExecutionOutput(
+                                200, "{\"ok\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                                "application/json", "req-pay", java.util.OptionalLong.empty()));
+                org.arrowcast.apilink.spi.CredentialProvider mockCreds =
+                        org.mockito.Mockito.mock(org.arrowcast.apilink.spi.CredentialProvider.class);
+                org.mockito.Mockito.when(mockCreds.resolve(org.mockito.ArgumentMatchers.any()))
+                        .thenReturn(new org.arrowcast.apilink.spi.CredentialProvider.ResolvedCredential(
+                                "X-Api-Key", "k", java.util.OptionalLong.empty()));
+
+                org.arrowcast.apilink.gateway.ToolInvocationPipeline pipeline =
+                        new org.arrowcast.apilink.gateway.ToolInvocationPipeline(
+                                props,
+                                mockConnector,
+                                new org.arrowcast.apilink.gateway.Bucket4jRateLimiter(props),
+                                mockCreds,
+                                new org.arrowcast.apilink.gateway.JsonTruncator(mapper),
+                                new org.arrowcast.apilink.gateway.PiiRedactor(props),
+                                new org.arrowcast.apilink.gateway.AuditLogger(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
+                                mapper
+                        );
+
+                org.arrowcast.apilink.spi.ExecutionContext ctx = new org.arrowcast.apilink.spi.ExecutionContext(
+                        "default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
+
+                // Valid card payment
+                org.arrowcast.apilink.gateway.InvocationResult cardRes = pipeline.invoke(
+                        new org.arrowcast.apilink.spi.ToolCall(
+                                "payments__createPayment",
+                                "payments",
+                                Map.of("body", Map.of(
+                                        "method", Map.of("type", "card", "last4", "4242"),
+                                        "metadata", "invoice-1"
+                                )),
+                                ctx
+                        ));
+                assertThat(cardRes).isInstanceOf(org.arrowcast.apilink.gateway.InvocationResult.Completed.class);
+
+                // Valid bank payment
+                org.arrowcast.apilink.gateway.InvocationResult bankRes = pipeline.invoke(
+                        new org.arrowcast.apilink.spi.ToolCall(
+                                "payments__createPayment",
+                                "payments",
+                                Map.of("body", Map.of(
+                                        "method", Map.of("type", "bank", "routingNumber", "110000000"),
+                                        "metadata", 42
+                                )),
+                                ctx
+                        ));
+                assertThat(bankRes).isInstanceOf(org.arrowcast.apilink.gateway.InvocationResult.Completed.class);
+
+                // Invalid union payload (missing required field for either branch) -> INVALID_ARGUMENTS
+                org.arrowcast.apilink.gateway.InvocationResult invalidRes = pipeline.invoke(
+                        new org.arrowcast.apilink.spi.ToolCall(
+                                "payments__createPayment",
+                                "payments",
+                                Map.of("body", Map.of(
+                                        "method", Map.of("type", "crypto", "wallet", "0x123"),
+                                        "metadata", "ok"
+                                )),
+                                ctx
+                        ));
+                assertThat(invalidRes).isInstanceOf(org.arrowcast.apilink.gateway.InvocationResult.Denied.class);
+                assertThat(((org.arrowcast.apilink.gateway.InvocationResult.Denied) invalidRes).code())
+                        .isEqualTo(org.arrowcast.apilink.spi.ApiLinkException.ErrorCode.INVALID_ARGUMENTS);
+            } finally {
+                compactorLogger.detachAppender(appender);
+            }
+        } finally {
+            Files.deleteIfExists(tempSpec);
+        }
+    }
+
+    private static ApiLinkProperties propertiesForSpec(
+            String specPath,
+            String sha256,
+            List<String> operationIds,
+            List<String> readOverrides,
+            List<String> enabledWriteTools
+    ) {
+        ApiLinkProperties.DefaultsProperties defaults = new ApiLinkProperties.DefaultsProperties(
+                25,
+                200,
+                3000,
+                15000,
+                1_048_576,
+                24_576,
+                new ApiLinkProperties.RateLimitProperties(60, 5, 30),
+                ApiLinkProperties.PiiRedactionProperties.standard(),
+                new ApiLinkProperties.AuditProperties(false)
+        );
+        ApiLinkProperties.AuthConfig auth = new ApiLinkProperties.AuthConfig(
+                ApiLinkProperties.AuthConfig.TYPE_STATIC_HEADER,
+                null, null, null, null, null, null, null, null, null, null, null,
+                "X-Api-Key", "", "test-key"
+        );
+        ApiLinkProperties.ServiceConfig service = new ApiLinkProperties.ServiceConfig(
+                specPath,
+                sha256,
+                "https://api.payments.example.com",
+                List.of("api.payments.example.com"),
+                3000,
+                15000,
+                auth,
+                new ApiLinkProperties.ExposeConfig(operationIds, readOverrides, enabledWriteTools)
+        );
+        return new ApiLinkProperties(
+                1,
+                new ApiLinkProperties.SecurityProperties(List.of("m".repeat(32)), List.of("a".repeat(32)), 65536, List.of()),
+                new ApiLinkProperties.OAuthProperties(false, "", 300, 30, "v1", Map.of()),
+                defaults,
+                Map.of("payments", service)
+        );
+    }
+
     private static ApiLinkProperties propertiesForCatalog(
             String sha256,
             int maxToolsPerService,

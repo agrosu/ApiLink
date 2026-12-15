@@ -20,6 +20,8 @@ import tools.jackson.databind.node.ObjectNode;
 public class JsonTruncator {
 
     public static final String TRUNCATION_HINT = "Narrow query filters to retrieve fewer items.";
+    public static final int MAX_PRESERVED_STRING_CHARS = 256;
+    public static final int MAX_PRESERVED_FIELDS_BYTES = 2_048;
     private static final double HEADROOM_FACTOR = 0.90;
 
     private final ObjectMapper objectMapper;
@@ -40,14 +42,16 @@ public class JsonTruncator {
             return new TruncationOutcome(rootNode, false, -1, -1);
         }
 
-        ArrayNode candidateArray = findTruncatableArray(rootNode);
-        if (candidateArray == null || candidateArray.isEmpty()) {
+        TruncatableTarget target = findTruncatableTarget(rootNode);
+        if (target == null || target.array().isEmpty()) {
             throw ApiLinkException.responseTooLarge(
                     "Upstream JSON response exceeds max-response-return-bytes (" + maxReturnBytes
                             + ") and cannot be structurally truncated");
         }
 
-        return truncateArrayToBudget(candidateArray, targetBytes, maxReturnBytes);
+        return truncateArrayToBudget(
+                target.array(), targetBytes, maxReturnBytes, target.array().size(),
+                target.sourceField(), target.preservedFields());
     }
 
     /**
@@ -64,14 +68,23 @@ public class JsonTruncator {
 
         if (alreadyTruncated && node instanceof ObjectNode wrapper && wrapper.get("data") instanceof ArrayNode data) {
             int totalCount = wrapper.has("totalCount") ? wrapper.get("totalCount").intValue() : data.size();
-            TruncationOutcome retrimmed = truncateArrayToBudget(data, maxReturnBytes, maxReturnBytes, totalCount);
+            String sourceField = (wrapper.has("sourceField") && wrapper.get("sourceField").isString())
+                    ? wrapper.get("sourceField").asString()
+                    : null;
+            ObjectNode preservedFields = (wrapper.get("preservedFields") instanceof ObjectNode pf && !pf.isEmpty())
+                    ? pf
+                    : null;
+            TruncationOutcome retrimmed = truncateArrayToBudget(
+                    data, maxReturnBytes, maxReturnBytes, totalCount, sourceField, preservedFields);
             return objectMapper.writeValueAsString(retrimmed.node());
         }
 
         if (!alreadyTruncated) {
-            ArrayNode candidate = findTruncatableArray(node);
-            if (candidate != null && !candidate.isEmpty()) {
-                TruncationOutcome trimmed = truncateArrayToBudget(candidate, maxReturnBytes, maxReturnBytes);
+            TruncatableTarget target = findTruncatableTarget(node);
+            if (target != null && !target.array().isEmpty()) {
+                TruncationOutcome trimmed = truncateArrayToBudget(
+                        target.array(), maxReturnBytes, maxReturnBytes, target.array().size(),
+                        target.sourceField(), target.preservedFields());
                 return objectMapper.writeValueAsString(trimmed.node());
             }
         }
@@ -80,11 +93,12 @@ public class JsonTruncator {
                 "Final redacted response exceeds max-response-return-bytes (" + maxReturnBytes + ")");
     }
 
-    private ArrayNode findTruncatableArray(JsonNode rootNode) {
+    private TruncatableTarget findTruncatableTarget(JsonNode rootNode) {
         if (rootNode instanceof ArrayNode arrayNode) {
-            return arrayNode;
+            return new TruncatableTarget(arrayNode, null, null);
         }
         if (rootNode instanceof ObjectNode objectNode) {
+            String largestKey = null;
             ArrayNode largest = null;
             int largestBytes = -1;
             for (Map.Entry<String, JsonNode> entry : objectNode.properties()) {
@@ -93,23 +107,55 @@ public class JsonTruncator {
                     if (size > largestBytes) {
                         largestBytes = size;
                         largest = arr;
+                        largestKey = entry.getKey();
                     }
                 }
             }
-            return largest;
+            if (largest == null) {
+                return null;
+            }
+            ObjectNode preservedFields = extractBoundedScalarSiblings(objectNode, largestKey);
+            return new TruncatableTarget(largest, largestKey, preservedFields);
         }
         return null;
     }
 
-    private TruncationOutcome truncateArrayToBudget(ArrayNode source, int budgetBytes, int maxReturnBytes) {
-        return truncateArrayToBudget(source, budgetBytes, maxReturnBytes, source.size());
+    private ObjectNode extractBoundedScalarSiblings(ObjectNode rootObject, String excludedKey) {
+        ObjectNode preserved = objectMapper.createObjectNode();
+        for (Map.Entry<String, JsonNode> entry : rootObject.properties()) {
+            String key = entry.getKey();
+            if (key.equals(excludedKey)) {
+                continue;
+            }
+            JsonNode value = entry.getValue();
+            if (!isEligiblePreservedScalar(value)) {
+                continue;
+            }
+            preserved.set(key, value);
+            if (serializedLength(preserved) > MAX_PRESERVED_FIELDS_BYTES) {
+                preserved.remove(key);
+            }
+        }
+        return preserved.isEmpty() ? null : preserved;
+    }
+
+    private static boolean isEligiblePreservedScalar(JsonNode value) {
+        if (value == null || value.isNull() || value.isMissingNode()) {
+            return false;
+        }
+        if (value.isString()) {
+            return value.asString().length() <= MAX_PRESERVED_STRING_CHARS;
+        }
+        return value.isBoolean() || value.isNumber();
     }
 
     private TruncationOutcome truncateArrayToBudget(
             ArrayNode source,
             int budgetBytes,
             int maxReturnBytes,
-            int totalCount
+            int totalCount,
+            String sourceField,
+            ObjectNode preservedFields
     ) {
         int low = 1;
         int high = source.size();
@@ -118,7 +164,7 @@ public class JsonTruncator {
 
         while (low <= high) {
             int mid = low + ((high - low) / 2);
-            ObjectNode candidate = buildWrapper(source, mid, totalCount);
+            ObjectNode candidate = buildWrapper(source, mid, totalCount, sourceField, preservedFields);
             int bytes = serializedLength(candidate);
             if (bytes <= budgetBytes) {
                 bestWrapper = candidate;
@@ -136,7 +182,13 @@ public class JsonTruncator {
         return new TruncationOutcome(bestWrapper, true, bestCount, totalCount);
     }
 
-    private ObjectNode buildWrapper(ArrayNode source, int count, int totalCount) {
+    private ObjectNode buildWrapper(
+            ArrayNode source,
+            int count,
+            int totalCount,
+            String sourceField,
+            ObjectNode preservedFields
+    ) {
         ObjectNode wrapper = objectMapper.createObjectNode();
         ArrayNode slice = objectMapper.createArrayNode();
         for (int i = 0; i < count; i++) {
@@ -147,11 +199,24 @@ public class JsonTruncator {
         wrapper.put("returnedCount", count);
         wrapper.put("totalCount", totalCount);
         wrapper.put("hint", TRUNCATION_HINT);
+        if (sourceField != null && !sourceField.isEmpty()) {
+            wrapper.put("sourceField", sourceField);
+        }
+        if (preservedFields != null && !preservedFields.isEmpty()) {
+            wrapper.set("preservedFields", preservedFields);
+        }
         return wrapper;
     }
 
     private int serializedLength(JsonNode node) {
         return objectMapper.writeValueAsBytes(node).length;
+    }
+
+    private record TruncatableTarget(
+            ArrayNode array,
+            String sourceField,
+            ObjectNode preservedFields
+    ) {
     }
 
     public record TruncationOutcome(

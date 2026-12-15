@@ -7,12 +7,13 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import org.arrowcast.apilink.config.ApiLinkProperties;
 import org.arrowcast.apilink.gateway.AuditLogger;
 import org.arrowcast.apilink.spi.ApiLinkException;
@@ -29,9 +30,10 @@ import org.springframework.stereotype.Component;
  * Single-flight, non-blocking OAuth 2.0 token coordinator:
  * <ul>
  *     <li>Lock-free hot reads for valid tokens beyond {@code refresh-skew-seconds}.</li>
- *     <li>Per-key {@link ReentrantLock} ({@code tryLock(10s)}) with Tx 1 / HTTP / Tx 2 CAS
- *         (up to 3 Tx 2 retries: 100ms, 200ms, 400ms) so DB connections are never held across HTTP.</li>
- *     <li>30-second per-token-epoch cooldown on {@code 401} force-refreshes.</li>
+ *     <li>Fixed 256-stripe {@link ReentrantLock} ({@code tryLock(10s)}) with Tx 1 / HTTP / Tx 2 CAS
+ *         (up to 3 Tx 2 retries: 100ms, 200ms, 400ms) so DB connections are never held across HTTP
+ *         and multi-owner keys never leak lock state.</li>
+ *     <li>30-second per-token-epoch cooldown on {@code 401} force-refreshes backed by a bounded Caffeine cache.</li>
  *     <li>{@link SmartLifecycle} {@link Phaser} drain at {@code phase = Integer.MAX_VALUE - 1000}
  *         so ECS {@code SIGTERM} waits for in-flight Tx 2 commits.</li>
  * </ul>
@@ -42,6 +44,8 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 
     public static final int SHUTDOWN_PHASE = Integer.MAX_VALUE - 1_000;
     public static final long LOCK_TIMEOUT_SECONDS = 10L;
+    public static final int LOCK_STRIPE_COUNT = 256;
+    public static final long MAX_COOLDOWN_ENTRIES = 10_000L;
     public static final Duration FORCE_REFRESH_COOLDOWN = Duration.ofSeconds(30);
     private static final long[] TX2_RETRY_BACKOFF_MS = { 100L, 200L, 400L };
 
@@ -52,8 +56,8 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
     private final AuditLogger auditLogger;
     private final Clock clock;
 
-    private final ConcurrentHashMap<OwnerServiceKey, ReentrantLock> keyLocks = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<OwnerServiceKey, ForceRefreshEpoch> forceRefreshEpochs = new ConcurrentHashMap<>();
+    private final ReentrantLock[] lockStripes;
+    private final Cache<OwnerServiceKey, ForceRefreshEpoch> forceRefreshEpochs;
     private final Phaser inFlightRefreshes = new Phaser(1);
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
@@ -83,6 +87,14 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
         this.tokenClient = Objects.requireNonNull(tokenClient, "tokenClient must not be null");
         this.auditLogger = Objects.requireNonNull(auditLogger, "auditLogger must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        this.lockStripes = new ReentrantLock[LOCK_STRIPE_COUNT];
+        for (int i = 0; i < LOCK_STRIPE_COUNT; i++) {
+            this.lockStripes[i] = new ReentrantLock();
+        }
+        this.forceRefreshEpochs = Caffeine.newBuilder()
+                .maximumSize(MAX_COOLDOWN_ENTRIES)
+                .expireAfterWrite(FORCE_REFRESH_COOLDOWN.multipliedBy(2))
+                .build();
     }
 
     public CredentialProvider.ResolvedCredential resolve(OwnerServiceKey key) {
@@ -106,7 +118,7 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
         int refreshSkewSeconds = refreshSkewSeconds(key.serviceId());
 
         // Cooldown guard against 401 refresh storms on the same token epoch
-        ForceRefreshEpoch lastEpoch = forceRefreshEpochs.get(key);
+        ForceRefreshEpoch lastEpoch = forceRefreshEpochs.getIfPresent(key);
         if (lastEpoch != null
                 && lastEpoch.version() == expectedVersion
                 && Duration.between(lastEpoch.timestamp(), clock.instant()).compareTo(FORCE_REFRESH_COOLDOWN) < 0) {
@@ -131,7 +143,7 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
             throw ApiLinkException.upstreamError("Gateway is shutting down; OAuth token refresh rejected", true);
         }
 
-        ReentrantLock lock = keyLocks.computeIfAbsent(key, k -> new ReentrantLock());
+        ReentrantLock lock = lockFor(key);
         boolean locked;
         try {
             locked = lock.tryLock(LOCK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -158,7 +170,7 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
                 return decryptAccessCredential(current);
             }
             if (forceRefresh) {
-                ForceRefreshEpoch lastEpoch = forceRefreshEpochs.get(key);
+                ForceRefreshEpoch lastEpoch = forceRefreshEpochs.getIfPresent(key);
                 if (lastEpoch != null
                         && lastEpoch.version() == expectedVersion
                         && Duration.between(lastEpoch.timestamp(), clock.instant()).compareTo(FORCE_REFRESH_COOLDOWN) < 0) {
@@ -168,9 +180,8 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
             }
 
             if (!current.hasRefreshToken()) {
-                tokenVault.markReauthRequired(key, "missing_refresh_token");
-                auditLogger.logOAuthReauthRequired(key.ownerId(), key.serviceId(), "missing_refresh_token");
-                throw ApiLinkException.reauthRequired(
+                return handlePermanentReauthFailure(
+                        key, current.version(), "missing_refresh_token", refreshSkewSeconds,
                         "OAuth service '" + key.serviceId() + "' has no refresh token and requires re-authorization");
             }
 
@@ -182,9 +193,8 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
                 refreshed = tokenClient.refreshAccessToken(key.serviceId(), refreshToken);
             } catch (OAuth2TokenClient.TokenExchangeException ex) {
                 if (ex.isPermanentReauthRequired()) {
-                    tokenVault.markReauthRequired(key, ex.errorCode());
-                    auditLogger.logOAuthReauthRequired(key.ownerId(), key.serviceId(), ex.errorCode());
-                    throw ApiLinkException.reauthRequired(
+                    return handlePermanentReauthFailure(
+                            key, current.version(), ex.errorCode(), refreshSkewSeconds,
                             "OAuth refresh rejected by provider (" + ex.errorCode() + "); re-authorization required");
                 }
                 if (ex.isRateLimited()) {
@@ -285,6 +295,32 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
                 "Failed to persist refreshed OAuth token after retries", true, lastError);
     }
 
+    private CredentialProvider.ResolvedCredential handlePermanentReauthFailure(
+            OwnerServiceKey key,
+            long expectedVersion,
+            String errorCode,
+            int refreshSkewSeconds,
+            String reauthMessage
+    ) {
+        boolean marked = tokenVault.markReauthRequired(key, errorCode, expectedVersion);
+        if (!marked) {
+            Optional<OAuthTokenRecord> latestOpt = tokenVault.findToken(key);
+            if (latestOpt.isPresent()) {
+                OAuthTokenRecord latest = latestOpt.get();
+                if (latest.status() == OAuthTokenRecord.Status.ACTIVE && latest.version() != expectedVersion) {
+                    if (isFreshBeyondSkew(latest, refreshSkewSeconds)) {
+                        return decryptAccessCredential(latest);
+                    }
+                    auditLogger.logOAuthRefreshFailed(key.ownerId(), key.serviceId(), "cas_version_conflict", false);
+                    throw ApiLinkException.upstreamError("Concurrent OAuth token update conflict", true);
+                }
+            }
+            throw ApiLinkException.reauthRequired(reauthMessage);
+        }
+        auditLogger.logOAuthReauthRequired(key.ownerId(), key.serviceId(), errorCode);
+        throw ApiLinkException.reauthRequired(reauthMessage);
+    }
+
     private OAuthTokenRecord requireActiveTokenOrFail(Optional<OAuthTokenRecord> maybeRecord, OwnerServiceKey key) {
         if (maybeRecord.isEmpty()) {
             throw ApiLinkException.reauthRequired(
@@ -326,6 +362,17 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
                 AesGcmKeyRingTokenCipher.refreshTokenAad(record.ownerId(), record.serviceId())
         );
         return new String(plaintext, StandardCharsets.UTF_8);
+    }
+
+    ReentrantLock lockFor(OwnerServiceKey key) {
+        int h = key.hashCode();
+        int spread = h ^ (h >>> 16);
+        return lockStripes[spread & (LOCK_STRIPE_COUNT - 1)];
+    }
+
+    long forceRefreshEpochCacheSize() {
+        forceRefreshEpochs.cleanUp();
+        return forceRefreshEpochs.estimatedSize();
     }
 
     private int refreshSkewSeconds(String serviceId) {

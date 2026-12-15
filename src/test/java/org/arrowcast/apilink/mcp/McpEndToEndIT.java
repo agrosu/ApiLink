@@ -127,6 +127,13 @@ class McpEndToEndIT {
     @Autowired
     ObjectMapper objectMapper;
 
+    @Autowired
+    io.micrometer.core.instrument.MeterRegistry meterRegistry;
+
+    @Autowired
+    @org.springframework.beans.factory.annotation.Qualifier("mcpSecurityFilterChain")
+    org.springframework.security.web.SecurityFilterChain mcpSecurityFilterChain;
+
     private RestClient mcpClient;
 
     @BeforeEach
@@ -161,15 +168,35 @@ class McpEndToEndIT {
 
     @Test
     void enforcesAuthOriginAnd64KiBBodyGuardrailsOnMcpEndpoint() {
+        // 0. Verify McpRequestGuardFilter precedes McpAuditFilter in the /mcp security chain
+        java.util.List<jakarta.servlet.Filter> filters = mcpSecurityFilterChain.getFilters();
+        int guardIdx = -1;
+        int auditIdx = -1;
+        for (int i = 0; i < filters.size(); i++) {
+            if (filters.get(i) instanceof org.arrowcast.apilink.security.McpRequestGuardFilter) {
+                guardIdx = i;
+            } else if (filters.get(i) instanceof org.arrowcast.apilink.security.McpAuditFilter) {
+                auditIdx = i;
+            }
+        }
+        assertThat(guardIdx).isGreaterThanOrEqualTo(0);
+        assertThat(auditIdx).isGreaterThan(guardIdx);
+
+        double invalidBefore = authRejectedCount("INVALID_MCP_TOKEN", "401");
+        double originBefore = authRejectedCount("DISALLOWED_MCP_ORIGIN", "403");
+        double payloadBefore = authRejectedCount("MCP_PAYLOAD_TOO_LARGE", "413");
+
         // 1. Admin bearer token rejected on /mcp with 401
         ResponseEntity<String> adminOnMcp = postMcpRaw(ADMIN_TOKEN, null,
                 "{\"jsonrpc\":\"2.0\",\"id\":\"a1\",\"method\":\"tools/list\",\"params\":{}}");
         assertThat(adminOnMcp.getStatusCode().value()).isEqualTo(401);
+        assertThat(authRejectedCount("INVALID_MCP_TOKEN", "401")).isEqualTo(invalidBefore + 1.0);
 
         // 2. Disallowed Origin rejected with 403
         ResponseEntity<String> disallowedOrigin = postMcpRaw(MCP_TOKEN, "https://evil.example.com",
                 "{\"jsonrpc\":\"2.0\",\"id\":\"o1\",\"method\":\"tools/list\",\"params\":{}}");
         assertThat(disallowedOrigin.getStatusCode().value()).isEqualTo(403);
+        assertThat(authRejectedCount("DISALLOWED_MCP_ORIGIN", "403")).isEqualTo(originBefore + 1.0);
 
         // 3. Allowed Origin permitted with 200
         ResponseEntity<String> allowedOrigin = postMcpRaw(MCP_TOKEN, "https://allowed.client.test",
@@ -181,6 +208,15 @@ class McpEndToEndIT {
                 + "x".repeat(70_000) + "\"}}";
         ResponseEntity<String> tooLarge = postMcpRaw(MCP_TOKEN, null, oversizedBody);
         assertThat(tooLarge.getStatusCode().value()).isEqualTo(413);
+        assertThat(authRejectedCount("MCP_PAYLOAD_TOO_LARGE", "413")).isEqualTo(payloadBefore + 1.0);
+    }
+
+    private double authRejectedCount(String reason, String status) {
+        io.micrometer.core.instrument.Counter counter = meterRegistry.find(AuditLogger.METRIC_AUTH_REJECTED)
+                .tag("reason", reason)
+                .tag("status", status)
+                .counter();
+        return counter == null ? 0.0 : counter.count();
     }
 
     @Test

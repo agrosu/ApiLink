@@ -2,8 +2,9 @@ package org.arrowcast.apilink.gateway;
 
 import java.time.Duration;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.bucket4j.Bandwidth;
 import io.github.bucket4j.Bucket;
 import io.github.bucket4j.ConsumptionProbe;
@@ -18,17 +19,20 @@ import org.springframework.stereotype.Component;
 /**
  * In-memory Bucket4j {@link RateLimiter} enforcing per-service read quotas and atomic
  * multi-bandwidth write budgets (minute + hourly in a single bucket so hourly denials
- * never drain minute tokens).
+ * never drain minute tokens), backed by bounded Caffeine caches.
  */
 @Component
 public class Bucket4jRateLimiter implements RateLimiter {
+
+    public static final long MAX_BUCKETS = 10_000L;
+    public static final Duration BUCKET_EXPIRE_AFTER_ACCESS = Duration.ofHours(2);
 
     private static final long NANOS_PER_SECOND = 1_000_000_000L;
 
     private final ApiLinkProperties.RateLimitProperties config;
     private final TimeMeter timeMeter;
-    private final ConcurrentHashMap<OwnerServiceKey, Bucket> readBuckets = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<OwnerServiceKey, Bucket> writeBuckets = new ConcurrentHashMap<>();
+    private final Cache<OwnerServiceKey, Bucket> readBuckets;
+    private final Cache<OwnerServiceKey, Bucket> writeBuckets;
 
     @Autowired
     public Bucket4jRateLimiter(ApiLinkProperties properties) {
@@ -37,8 +41,23 @@ public class Bucket4jRateLimiter implements RateLimiter {
     }
 
     public Bucket4jRateLimiter(ApiLinkProperties.RateLimitProperties config, TimeMeter timeMeter) {
+        this(config, timeMeter, MAX_BUCKETS);
+    }
+
+    Bucket4jRateLimiter(ApiLinkProperties.RateLimitProperties config, TimeMeter timeMeter, long maxBuckets) {
         this.config = Objects.requireNonNull(config, "config must not be null");
         this.timeMeter = Objects.requireNonNull(timeMeter, "timeMeter must not be null");
+        if (maxBuckets <= 0) {
+            throw new IllegalArgumentException("maxBuckets must be > 0");
+        }
+        this.readBuckets = Caffeine.newBuilder()
+                .maximumSize(maxBuckets)
+                .expireAfterAccess(BUCKET_EXPIRE_AFTER_ACCESS)
+                .build();
+        this.writeBuckets = Caffeine.newBuilder()
+                .maximumSize(maxBuckets)
+                .expireAfterAccess(BUCKET_EXPIRE_AFTER_ACCESS)
+                .build();
     }
 
     @Override
@@ -47,8 +66,8 @@ public class Bucket4jRateLimiter implements RateLimiter {
         Objects.requireNonNull(actionType, "actionType must not be null");
 
         Bucket bucket = switch (actionType) {
-            case READ -> readBuckets.computeIfAbsent(key, ignored -> createReadBucket());
-            case WRITE -> writeBuckets.computeIfAbsent(key, ignored -> createWriteBucket());
+            case READ -> readBuckets.get(key, ignored -> createReadBucket());
+            case WRITE -> writeBuckets.get(key, ignored -> createWriteBucket());
             case DESTRUCTIVE, UNKNOWN -> null;
         };
 
@@ -62,6 +81,16 @@ public class Bucket4jRateLimiter implements RateLimiter {
         }
         long waitSeconds = Math.max(1L, (probe.getNanosToWaitForRefill() + NANOS_PER_SECOND - 1L) / NANOS_PER_SECOND);
         return RateLimitDecision.deny(waitSeconds);
+    }
+
+    long estimatedReadBucketCount() {
+        readBuckets.cleanUp();
+        return readBuckets.estimatedSize();
+    }
+
+    long estimatedWriteBucketCount() {
+        writeBuckets.cleanUp();
+        return writeBuckets.estimatedSize();
     }
 
     private Bucket createReadBucket() {

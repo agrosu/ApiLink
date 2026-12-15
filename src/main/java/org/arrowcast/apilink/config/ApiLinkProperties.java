@@ -143,12 +143,17 @@ public record ApiLinkProperties(
             @DefaultValue("true") Boolean enabled,
             @DefaultValue("[REDACTED]") String mask,
             List<String> fieldNames,
+            List<String> excludeFieldNames,
             List<String> builtInPatterns,
             Map<String, String> customRe2jPatterns
     ) {
 
         private static final List<String> DEFAULT_FIELD_NAMES = List.of(
                 "email", "phone", "ssn", "password", "secret", "token", "authorization"
+        );
+        public static final List<String> DEFAULT_EXCLUDE_FIELD_NAMES = List.of(
+                "nextPageToken", "pageToken", "continuationToken", "cursorToken",
+                "tokenCount", "maxTokens", "emailVerified", "phoneVerified", "phoneType"
         );
         private static final List<String> DEFAULT_BUILT_IN_PATTERNS = List.of(
                 "email", "phone", "jwt", "bearer"
@@ -158,12 +163,22 @@ public record ApiLinkProperties(
             enabled = enabled == null || enabled;
             mask = mask == null ? "[REDACTED]" : mask;
             fieldNames = fieldNames == null ? DEFAULT_FIELD_NAMES : copyStringList(fieldNames);
+            excludeFieldNames = excludeFieldNames == null
+                    ? DEFAULT_EXCLUDE_FIELD_NAMES
+                    : copyStringList(excludeFieldNames);
             builtInPatterns = builtInPatterns == null ? DEFAULT_BUILT_IN_PATTERNS : copyStringList(builtInPatterns);
             customRe2jPatterns = copyStringMap(customRe2jPatterns);
         }
 
         public static PiiRedactionProperties standard() {
-            return new PiiRedactionProperties(true, "[REDACTED]", DEFAULT_FIELD_NAMES, DEFAULT_BUILT_IN_PATTERNS, Map.of());
+            return new PiiRedactionProperties(
+                    true,
+                    "[REDACTED]",
+                    DEFAULT_FIELD_NAMES,
+                    DEFAULT_EXCLUDE_FIELD_NAMES,
+                    DEFAULT_BUILT_IN_PATTERNS,
+                    Map.of()
+            );
         }
     }
 

@@ -232,7 +232,7 @@ public class OpenApiConnector {
                 throw ApiLinkException.invalidArguments("Missing required path parameter: " + paramName);
             }
             String stringVal = stringifyScalar(rawVal, "path." + paramName);
-            validateNoPathOrQueryInjection(stringVal, "path." + paramName);
+            validatePathSegment(stringVal, "path." + paramName);
             String encoded = UriUtils.encodePathSegment(stringVal, StandardCharsets.UTF_8);
             matcher.appendReplacement(resolvedPath, Matcher.quoteReplacement(encoded));
         }
@@ -257,12 +257,12 @@ public class OpenApiConnector {
                             continue;
                         }
                         String s = stringifyScalar(item, "query." + key);
-                        validateNoPathOrQueryInjection(s, "query." + key);
+                        validateQueryValue(s, "query." + key);
                         encodedPairs.add(encodeQueryPair(key, s));
                     }
                 } else {
                     String s = stringifyScalar(rawVal, "query." + key);
-                    validateNoPathOrQueryInjection(s, "query." + key);
+                    validateQueryValue(s, "query." + key);
                     encodedPairs.add(encodeQueryPair(key, s));
                 }
             }
@@ -313,7 +313,7 @@ public class OpenApiConnector {
         return result;
     }
 
-    private static void validateNoPathOrQueryInjection(String value, String fieldName) {
+    private static void validatePathSegment(String value, String fieldName) {
         if (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0 || value.indexOf('\0') >= 0) {
             throw ApiLinkException.invalidArguments("Illegal control character in " + fieldName);
         }
@@ -329,14 +329,40 @@ public class OpenApiConnector {
                 || lower.contains("?")
                 || lower.contains("@")) {
             throw ApiLinkException.invalidArguments(
-                    "Disallowed path/query delimiter or traversal sequence in " + fieldName);
+                    "Disallowed path delimiter or traversal sequence in " + fieldName);
+        }
+    }
+
+    private static void validateQueryValue(String value, String fieldName) {
+        if (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0 || value.indexOf('\0') >= 0) {
+            throw ApiLinkException.invalidArguments("Illegal control character in " + fieldName);
+        }
+        if (value.toLowerCase(Locale.ROOT).contains("%00")) {
+            throw ApiLinkException.invalidArguments("Disallowed encoded null byte in " + fieldName);
         }
     }
 
     private static String encodeQueryPair(String key, String value) {
-        return UriUtils.encodeQueryParam(key, StandardCharsets.UTF_8)
-                + "="
-                + UriUtils.encodeQueryParam(value, StandardCharsets.UTF_8);
+        return encodeQueryComponent(key) + "=" + encodeQueryComponent(value);
+    }
+
+    private static String encodeQueryComponent(String input) {
+        byte[] bytes = input.getBytes(StandardCharsets.UTF_8);
+        StringBuilder sb = new StringBuilder(bytes.length);
+        for (byte b : bytes) {
+            int c = b & 0xFF;
+            if ((c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-' || c == '.' || c == '_' || c == '~') {
+                sb.append((char) c);
+            } else {
+                sb.append('%');
+                sb.append(Character.toUpperCase(Character.forDigit((c >> 4) & 0xF, 16)));
+                sb.append(Character.toUpperCase(Character.forDigit(c & 0xF, 16)));
+            }
+        }
+        return sb.toString();
     }
 
     @SuppressWarnings("unchecked")

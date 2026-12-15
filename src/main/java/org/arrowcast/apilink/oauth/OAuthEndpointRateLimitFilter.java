@@ -3,11 +3,11 @@ package org.arrowcast.apilink.oauth;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.bucket4j.Bandwidth;
 import io.github.bucket4j.Bucket;
 import io.github.bucket4j.ConsumptionProbe;
@@ -28,28 +28,34 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
  * Enforces per-client-IP rate limiting on public browser OAuth endpoints
- * ({@code /oauth/launch/*} and {@code /oauth/*\/callback}) using a synchronized
- * fixed-capacity LRU map ({@code maxEntries = 10_000}) of Bucket4j token buckets.
+ * ({@code /oauth/launch/*} and {@code /oauth/*\/callback}) using a bounded
+ * Caffeine cache ({@code maxEntries = 10_000}, 5-minute idle expiration) of Bucket4j token buckets.
  */
 public final class OAuthEndpointRateLimitFilter extends OncePerRequestFilter {
 
     public static final int FILTER_ORDER = Ordered.HIGHEST_PRECEDENCE + 10;
-    public static final int MAX_ENTRIES = 10_000;
+    public static final long MAX_ENTRIES = 10_000L;
+    public static final Duration BUCKET_EXPIRE_AFTER_ACCESS = Duration.ofMinutes(5);
 
     private final int requestsPerMinute;
-    private final Map<String, Bucket> bucketsByIp;
+    private final Cache<String, Bucket> bucketsByIp;
 
     public OAuthEndpointRateLimitFilter(int requestsPerMinute) {
+        this(requestsPerMinute, MAX_ENTRIES);
+    }
+
+    OAuthEndpointRateLimitFilter(int requestsPerMinute, long maxEntries) {
         if (requestsPerMinute <= 0) {
             throw new IllegalArgumentException("requestsPerMinute must be > 0");
         }
+        if (maxEntries <= 0) {
+            throw new IllegalArgumentException("maxEntries must be > 0");
+        }
         this.requestsPerMinute = requestsPerMinute;
-        this.bucketsByIp = new LinkedHashMap<>(64, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, Bucket> eldest) {
-                return size() > MAX_ENTRIES;
-            }
-        };
+        this.bucketsByIp = Caffeine.newBuilder()
+                .maximumSize(maxEntries)
+                .expireAfterAccess(BUCKET_EXPIRE_AFTER_ACCESS)
+                .build();
     }
 
     @Override
@@ -85,9 +91,12 @@ public final class OAuthEndpointRateLimitFilter extends OncePerRequestFilter {
     }
 
     private Bucket resolveBucket(String clientIp) {
-        synchronized (bucketsByIp) {
-            return bucketsByIp.computeIfAbsent(clientIp, ip -> createBucket());
-        }
+        return bucketsByIp.get(clientIp, ip -> createBucket());
+    }
+
+    long estimatedBucketCount() {
+        bucketsByIp.cleanUp();
+        return bucketsByIp.estimatedSize();
     }
 
     private Bucket createBucket() {

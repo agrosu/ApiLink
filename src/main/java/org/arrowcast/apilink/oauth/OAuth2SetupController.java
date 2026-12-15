@@ -117,6 +117,89 @@ public class OAuth2SetupController {
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
+    public static final int KEY_ROTATION_BATCH_SIZE = 100;
+
+    @PostMapping("/admin/oauth/rotate-keys")
+    public ResponseEntity<Map<String, Object>> rotateEncryptionKeys() {
+        String activeKeyId = properties.oauth().activeKeyId();
+        String correlationId = UUID.randomUUID().toString();
+        int rotatedCount = 0;
+        int skippedCount = 0;
+        int failedCount = 0;
+
+        String afterOwnerId = "";
+        String afterServiceId = "";
+        while (true) {
+            java.util.List<OAuthTokenRecord> batch = tokenVault.findTokensNotUsingKey(
+                    activeKeyId, afterOwnerId, afterServiceId, KEY_ROTATION_BATCH_SIZE);
+            if (batch.isEmpty()) {
+                break;
+            }
+            for (OAuthTokenRecord row : batch) {
+                afterOwnerId = row.ownerId();
+                afterServiceId = row.serviceId();
+                try {
+                    String accessAad = AesGcmKeyRingTokenCipher.accessTokenAad(row.ownerId(), row.serviceId());
+                    byte[] accessPlaintext = tokenCipher.decrypt(
+                            row.keyId(), row.accessTokenIv(), row.accessTokenCt(), accessAad);
+                    TokenCipher.EncryptedPayload reencryptedAccess = tokenCipher.encrypt(
+                            activeKeyId, accessPlaintext, accessAad);
+
+                    byte[] refreshIv = null;
+                    byte[] refreshCt = null;
+                    if (row.hasRefreshToken()) {
+                        String refreshAad = AesGcmKeyRingTokenCipher.refreshTokenAad(row.ownerId(), row.serviceId());
+                        byte[] refreshPlaintext = tokenCipher.decrypt(
+                                row.keyId(), row.refreshTokenIv(), row.refreshTokenCt(), refreshAad);
+                        TokenCipher.EncryptedPayload reencryptedRefresh = tokenCipher.encrypt(
+                                activeKeyId, refreshPlaintext, refreshAad);
+                        refreshIv = reencryptedRefresh.iv();
+                        refreshCt = reencryptedRefresh.ciphertext();
+                    }
+
+                    OAuthTokenRecord updated = new OAuthTokenRecord(
+                            row.ownerId(),
+                            row.serviceId(),
+                            row.status(),
+                            activeKeyId,
+                            reencryptedAccess.iv(),
+                            reencryptedAccess.ciphertext(),
+                            refreshIv,
+                            refreshCt,
+                            row.tokenType(),
+                            row.scopes(),
+                            row.accessTokenExpiresAt(),
+                            row.refreshTokenExpiresAt(),
+                            row.lastErrorCode(),
+                            row.version() + 1L,
+                            clock.instant()
+                    );
+                    if (tokenVault.reencryptToken(updated, row.version())) {
+                        rotatedCount++;
+                    } else {
+                        skippedCount++;
+                    }
+                } catch (RuntimeException ex) {
+                    failedCount++;
+                }
+            }
+            if (batch.size() < KEY_ROTATION_BATCH_SIZE) {
+                break;
+            }
+        }
+
+        auditLogger.logOAuthKeysRotated(activeKeyId, rotatedCount, skippedCount, failedCount, correlationId);
+
+        return ResponseEntity.ok()
+                .headers(noStoreHeaders())
+                .body(Map.of(
+                        "activeKeyId", activeKeyId,
+                        "rotatedCount", rotatedCount,
+                        "skippedCount", skippedCount,
+                        "failedCount", failedCount
+                ));
+    }
+
     @PostMapping("/admin/oauth/{serviceId}/start")
     public ResponseEntity<Map<String, Object>> startOAuthLink(@PathVariable String serviceId) {
         ApiLinkProperties.ServiceConfig service = properties.services().get(serviceId);
@@ -133,23 +216,20 @@ public class OAuth2SetupController {
 
         String launchTicket = generateRandomBase64Url();
         String launchTicketHash = sha256Hex(launchTicket);
-        // Temporary placeholders replaced atomically when GET /oauth/launch/{ticket} binds the browser session.
-        String initialStateHash = sha256Hex(generateRandomBase64Url());
-        String initialBrowserBindingHash = sha256Hex(generateRandomBase64Url());
 
         Instant now = clock.instant();
         Instant expiresAt = now.plusSeconds(properties.oauth().stateTtlSeconds());
         String activeKeyId = properties.oauth().activeKeyId();
 
         PendingFlowRecord pending = new PendingFlowRecord(
-                initialStateHash,
+                null,
                 launchTicketHash,
                 OwnerServiceKey.DEFAULT_OWNER_ID,
                 serviceId,
                 activeKeyId,
                 null,
                 null,
-                initialBrowserBindingHash,
+                null,
                 null,
                 expiresAt,
                 now
@@ -275,10 +355,13 @@ public class OAuth2SetupController {
     ) {
         String correlationId = UUID.randomUUID().toString();
         ResponseCookie clearCookie = clearBindingCookie(serviceId);
+        String cookieNonce = extractBindingCookie(request);
 
         if (error != null && !error.isBlank()) {
-            if (state != null && !state.isBlank()) {
-                tokenVault.deletePendingStateIfPresent(sha256Hex(state), serviceId);
+            boolean deleted = false;
+            if (state != null && !state.isBlank() && cookieNonce != null && !cookieNonce.isBlank()) {
+                deleted = tokenVault.deletePendingStateIfPresent(
+                        sha256Hex(state), serviceId, sha256Hex(cookieNonce));
             }
             auditLogger.logOAuthLinkFailed(
                     OwnerServiceKey.DEFAULT_OWNER_ID,
@@ -287,13 +370,14 @@ public class OAuth2SetupController {
                     correlationId
             );
             HttpHeaders headers = noStoreHtmlHeaders();
-            headers.add(HttpHeaders.SET_COOKIE, clearCookie.toString());
+            if (deleted) {
+                headers.add(HttpHeaders.SET_COOKIE, clearCookie.toString());
+            }
             return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                     .headers(headers)
                     .body(ERROR_HTML);
         }
 
-        String cookieNonce = extractBindingCookie(request);
         if (code == null || code.isBlank()
                 || state == null || state.isBlank()
                 || cookieNonce == null || cookieNonce.isBlank()) {

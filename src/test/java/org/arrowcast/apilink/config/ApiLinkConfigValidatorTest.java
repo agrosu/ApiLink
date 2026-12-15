@@ -189,19 +189,31 @@ class ApiLinkConfigValidatorTest {
         ApiLinkProperties base = staticOnlyProperties();
 
         ApiLinkProperties badRegex = withPii(base, new ApiLinkProperties.PiiRedactionProperties(
-                true, "[REDACTED]", List.of("email"), List.of("email"), Map.of("broken", "[unclosed(")));
+                true, "[REDACTED]", List.of("email"), List.of(), List.of("email"), Map.of("broken", "[unclosed(")));
         assertThatThrownBy(() -> validator(badRegex).validate())
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("not a valid RE2J pattern");
 
         ApiLinkProperties badBuiltIn = withPii(base, new ApiLinkProperties.PiiRedactionProperties(
-                true, "[REDACTED]", List.of("email"), List.of("credit_card_typo"), Map.of()));
+                true, "[REDACTED]", List.of("email"), List.of(), List.of("credit_card_typo"), Map.of()));
         assertThatThrownBy(() -> validator(badBuiltIn).validate())
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("unsupported entry");
 
+        ApiLinkProperties blankFieldName = withPii(base, new ApiLinkProperties.PiiRedactionProperties(
+                true, "[REDACTED]", List.of(" "), List.of(), List.of("email"), Map.of()));
+        assertThatThrownBy(() -> validator(blankFieldName).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("field-names[0] must not be blank");
+
+        ApiLinkProperties blankExcludeField = withPii(base, new ApiLinkProperties.PiiRedactionProperties(
+                true, "[REDACTED]", List.of("email"), List.of(""), List.of("email"), Map.of()));
+        assertThatThrownBy(() -> validator(blankExcludeField).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("exclude-field-names[0] must not be blank");
+
         ApiLinkProperties validCustom = withPii(base, new ApiLinkProperties.PiiRedactionProperties(
-                true, "[REDACTED]", List.of("email"), List.of("email", "jwt"), Map.of("orderToken", "ORD-[0-9]{6}")));
+                true, "[REDACTED]", List.of("email"), List.of("nextPageToken"), List.of("email", "jwt"), Map.of("orderToken", "ORD-[0-9]{6}")));
         assertThatCode(() -> validator(validCustom).validate()).doesNotThrowAnyException();
     }
 
@@ -340,30 +352,70 @@ class ApiLinkConfigValidatorTest {
         AuditLogger auditLogger = new AuditLogger(registry);
         ExecutionContext ctx = new ExecutionContext("default", "MCP_CLIENT", "runtime-token", "corr-1", "mcp-1", "req-1");
 
-        auditLogger.logToolResult(
-                ctx, "shop", "shop__listOrders", "/orders", ActionType.READ,
-                "GET", "ALLOWED", "up-1", 200, 42L, 30L, 2, false, 512);
-        auditLogger.logToolDenied(
-                ctx, "", "untrusted-attacker-tool-name", "", "POST", "UNKNOWN_TOOL", 3L, false);
-        auditLogger.logOAuthReauthRequired("default", "shop", "invalid_grant");
-        auditLogger.logOAuthRefreshFailed("default", "shop", "db_timeout", true);
+        ch.qos.logback.classic.Logger auditLog =
+                (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(AuditLogger.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        auditLog.addAppender(appender);
+        try {
+            auditLogger.logToolResult(
+                    ctx, "shop", "shop__listOrders", "/orders", ActionType.READ,
+                    "GET", "ALLOWED", "up-1", 200, 42L, 30L, 2, false, 512);
+            auditLogger.logToolDenied(
+                    ctx, "", "untrusted-attacker-tool-name", "", "POST", "UNKNOWN_TOOL", 3L, false);
+            auditLogger.logOAuthReauthRequired("default", "shop", "invalid_grant");
+            auditLogger.logOAuthRefreshFailed("default", "shop", "db_timeout", true);
+            auditLogger.logAuthRejected("/mcp", 401, "INVALID_MCP_TOKEN", "corr-auth-1");
+            auditLogger.logAuthRejected("/mcp", 403, "UNBOUNDED_CUSTOM_REASON", "corr-auth-2");
+            auditLogger.logOAuthKeysRotated("v2", 3, 1, 0, "corr-rot-1");
 
-        assertThat(registry.get(AuditLogger.METRIC_TOOL_CALLS)
-                .tag("tool", "shop__listOrders").tag("method", "GET").tag("outcome", "ALLOWED")
-                .counter().count()).isEqualTo(1.0);
-        assertThat(registry.get(AuditLogger.METRIC_TOOL_CALLS)
-                .tag("tool", "_unknown").tag("outcome", "UNKNOWN_TOOL")
-                .counter().count()).isEqualTo(1.0);
-        assertThat(registry.get(AuditLogger.METRIC_PII_REDACTIONS)
-                .tag("tool", "shop__listOrders").counter().count()).isEqualTo(2.0);
-        assertThat(registry.get(AuditLogger.METRIC_TOOL_DURATION)
-                .tag("tool", "shop__listOrders").timer().count()).isEqualTo(1L);
-        assertThat(registry.get(AuditLogger.METRIC_UPSTREAM_DURATION)
-                .tag("tool", "shop__listOrders").timer().count()).isEqualTo(1L);
-        assertThat(registry.get(AuditLogger.METRIC_OAUTH_REAUTH_REQUIRED)
-                .tag("service", "shop").counter().count()).isEqualTo(1.0);
-        assertThat(registry.get(AuditLogger.METRIC_OAUTH_REFRESH_PERSIST_FAILURES)
-                .tag("service", "shop").counter().count()).isEqualTo(1.0);
+            assertThat(registry.get(AuditLogger.METRIC_TOOL_CALLS)
+                    .tag("tool", "shop__listOrders").tag("method", "GET").tag("outcome", "ALLOWED")
+                    .counter().count()).isEqualTo(1.0);
+            assertThat(registry.get(AuditLogger.METRIC_TOOL_CALLS)
+                    .tag("tool", "_unknown").tag("outcome", "UNKNOWN_TOOL")
+                    .counter().count()).isEqualTo(1.0);
+            assertThat(registry.get(AuditLogger.METRIC_PII_REDACTIONS)
+                    .tag("tool", "shop__listOrders").counter().count()).isEqualTo(2.0);
+            assertThat(registry.get(AuditLogger.METRIC_TOOL_DURATION)
+                    .tag("tool", "shop__listOrders").timer().count()).isEqualTo(1L);
+            assertThat(registry.get(AuditLogger.METRIC_UPSTREAM_DURATION)
+                    .tag("tool", "shop__listOrders").timer().count()).isEqualTo(1L);
+            assertThat(registry.get(AuditLogger.METRIC_OAUTH_REAUTH_REQUIRED)
+                    .tag("service", "shop").counter().count()).isEqualTo(1.0);
+            assertThat(registry.get(AuditLogger.METRIC_OAUTH_REFRESH_PERSIST_FAILURES)
+                    .tag("service", "shop").counter().count()).isEqualTo(1.0);
+            assertThat(registry.get(AuditLogger.METRIC_AUTH_REJECTED)
+                    .tag("reason", "INVALID_MCP_TOKEN").tag("status", "401")
+                    .counter().count()).isEqualTo(1.0);
+            assertThat(registry.get(AuditLogger.METRIC_AUTH_REJECTED)
+                    .tag("reason", "_unknown").tag("status", "403")
+                    .counter().count()).isEqualTo(1.0);
+
+            assertThat(appender.list)
+                    .filteredOn(e -> e.getKeyValuePairs() != null
+                            && e.getKeyValuePairs().stream()
+                            .anyMatch(kv -> "event_type".equals(kv.key)
+                                    && AuditLogger.EVENT_AUTH_REJECTED.equals(kv.value)))
+                    .hasSize(2)
+                    .allSatisfy(event -> {
+                        assertThat(event.getKeyValuePairs())
+                                .anyMatch(kv -> "request_path".equals(kv.key) && "/mcp".equals(kv.value))
+                                .anyMatch(kv -> "http_status".equals(kv.key))
+                                .noneMatch(kv -> "path_template".equals(kv.key))
+                                .noneMatch(kv -> "upstream_status".equals(kv.key));
+                    });
+
+            assertThat(appender.list)
+                    .anySatisfy(event -> assertThat(event.getKeyValuePairs())
+                            .anyMatch(kv -> "event_type".equals(kv.key)
+                                    && AuditLogger.EVENT_OAUTH_KEYS_ROTATED.equals(kv.value))
+                            .anyMatch(kv -> "active_key_id".equals(kv.key) && "v2".equals(kv.value))
+                            .anyMatch(kv -> "rotated_count".equals(kv.key) && Integer.valueOf(3).equals(kv.value)));
+        } finally {
+            auditLog.detachAppender(appender);
+        }
     }
 
     @Configuration(proxyBeanMethods = false)
