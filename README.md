@@ -4,7 +4,7 @@
 
 Sitting between an external MCP client / AI agent (which owns its own LLM provider keys) and downstream business APIs, ApiLink compiles SHA-256-pinned local OpenAPI specifications into collision-free MCP tools while enforcing **fail-closed authorization**, **JSON Schema input validation**, **SSRF hardening**, **per-service read quotas & atomic multi-bandwidth write budgets**, **truncate-before-redact linear-time PII redaction (Google RE2J)**, and **structured ECS audit logging**.
 
-> **Status:** v0.1 implemented and verified (`./mvnw verify`). Human-in-the-loop approval gates for mutating actions are planned for **v0.2**; in v0.1, `DELETE` operations are hard-banned at boot and `POST`/`PUT`/`PATCH` mutations require explicit opt-in via `expose.enabled-write-tools`.
+> **Status:** v0.2 implemented. Human-in-the-loop approval gates for mutating actions are planned for a future release; `DELETE` operations remain hard-banned at boot and `POST`/`PUT`/`PATCH` mutations require explicit opt-in via `expose.enabled-write-tools`.
 
 ---
 
@@ -13,7 +13,7 @@ Sitting between an external MCP client / AI agent (which owns its own LLM provid
 ```mermaid
 flowchart LR
     Client["MCP Client / Agent<br/>(owns LLM keys)"] -->|"POST /mcp (Bearer + Origin/64KB Guard)"| MCP["Stateless MCP Adapter<br/>(Spring AI 2.1 WebMVC)"]
-    Admin["Operator / Setup CLI"] -->|"POST /admin/oauth/{id}/start"| OAuthCtrl["Headless OAuth 2.0 Setup<br/>(Browser-Bound PKCE)"]
+    Admin["Operator / Setup CLI"] -->|"POST /admin/oauth/{id}/start<br/>POST /admin/oauth/rotate-keys"| OAuthCtrl["Headless OAuth 2.0 Setup & Key Rotation<br/>(Browser-Bound PKCE)"]
 
     subgraph Gateway["ApiLink Gateway (org.arrowcast.apilink)"]
         Pipe["ToolInvocationPipeline<br/>(Policy -> Schema -> RateLimit -> Truncate -> RE2J Redact -> ECS Audit)"]
@@ -32,18 +32,18 @@ flowchart LR
 ### Conditional PostgreSQL Footprint
 
 - **Static-Header Only (`apilink.oauth.enabled=false`, default):** `OAuthAutoConfigurationImportFilter` suppresses Spring Boot JDBC, DataSource, and Flyway auto-configurations so ApiLink boots with **zero database dependencies**.
-- **OAuth 2.0 Enabled (`apilink.oauth.enabled=true`):** Activates HikariCP, Flyway migrations (`V1__init_oauth_vault.sql`), `AesGcmKeyRingTokenCipher`, `JdbcTokenVault`, `OAuth2TokenCoordinator`, and `OAuth2SetupController`, and automatically appends `db` to `/actuator/health/readiness` on management port `8081`.
+- **OAuth 2.0 Enabled (`apilink.oauth.enabled=true`):** Activates HikariCP, Flyway migrations (`V1__init_oauth_vault.sql`, `V2__pending_flows_pk_and_cleanup.sql`), `AesGcmKeyRingTokenCipher`, `JdbcTokenVault`, `OAuth2TokenCoordinator`, and `OAuth2SetupController` (including `POST /admin/oauth/rotate-keys` for active-key batch re-encryption), and automatically appends `db` to `/actuator/health/readiness` on management port `8081`.
 
 ---
 
-## Key Capabilities (v0.1)
+## Key Capabilities (v0.2)
 
-- **Pinned Local OpenAPI 3.0 / 3.1 Compilation:** Parses YAML/JSON specs directly via Spring Boot 4.2's Jackson 3 `YAMLMapper`, verifies `spec-sha256` at boot, rejects non-local `$ref` pointers, compacts schemas selectively for allowlisted operations only, and exposes nested collision-free `{path?, query?, headers?, body?}` MCP input schemas.
-- **Explicit Governance & Fail-Closed Defaults:** Hard-bans `DELETE` at boot; exposes `POST`/`PUT`/`PATCH` mutations only when explicitly opted in via `expose.enabled-write-tools` (with explicit `POST`-as-`READ` overrides logged `WARN`); validates arguments with `com.networknt:json-schema-validator`.
+- **Pinned Local OpenAPI 3.0 / 3.1 Compilation:** Parses YAML/JSON specs directly via Spring Boot 4.2's Jackson 3 `YAMLMapper`, verifies `spec-sha256` at boot, rejects non-local `$ref` pointers, compacts schemas selectively for allowlisted operations (preserving bounded multi-branch `oneOf`/`anyOf` unions up to 8 branches with `discriminator.propertyName`), and exposes nested collision-free `{path?, query?, headers?, body?}` MCP input schemas.
+- **Explicit Governance & Fail-Closed Defaults:** Hard-bans `DELETE` at boot; exposes `POST`/`PUT`/`PATCH` mutations only when explicitly opted in via `expose.enabled-write-tools` (with explicit `POST`-as-`READ` overrides logged `WARN`); validates arguments with `com.networknt:json-schema-validator`; separates strict path-traversal rejection from RFC 3986 query percent-encoding so legitimate query values (`@`, `/`, `?`, `#`) work safely.
 - **Two Dedicated SSRF-Hardened Apache HttpClient 5 Pools:** Separate OAuth 2.0 and OpenAPI pools sharing stateless `SsrfValidatingDnsResolver`, `AllowedHostsInterceptor`, disabled redirects/retries/decompression, and `BoundedStreamReader` (`1 MiB` hard cap).
-- **Per-Service Rate Limits & Write Budgets:** Bucket4j per-service read buckets (`60/min`) and atomic multi-bandwidth write buckets (`5/min` + `30/hour`).
-- **Truncate-Before-Redact PII Protection:** Structurally truncates oversized arrays (`24 KiB` default cap with 10% headroom, standard `{data, truncated, returnedCount, totalCount, hint}` wrapper) before scanning surviving trees with linear-time Google RE2J patterns (`email`, `phone`, `jwt`, `bearer`, custom patterns) and case-insensitive `field-names` matching across string and non-string values.
-- **Observability & Standardized MCP Errors:** Single-line ECS JSON audit logs (`TOOL_ATTEMPT`, `TOOL_RESULT`, `TOOL_DENIED`, `OAUTH_*`, `AUTH_REJECTED`), Prometheus metrics on internal port `8081`, and standardized 6-code MCP `isError: true` payloads (`RATE_LIMITED`, `INVALID_ARGUMENTS`, `REAUTH_REQUIRED`, `RESPONSE_TOO_LARGE`, `REDACTION_FAILED`, `UPSTREAM_ERROR`).
+- **Bounded Rate Limits & Multi-Owner OAuth Hardening:** Caffeine-backed Bucket4j per-service read buckets (`60/min`) and atomic multi-bandwidth write buckets (`5/min` + `30/hour`), 256-stripe OAuth refresh locks, version-gated CAS `REAUTH_REQUIRED` transitions, cookie-bound OAuth error-callback cleanup, and admin key-rotation (`POST /admin/oauth/rotate-keys`).
+- **Truncate-Before-Redact PII Protection:** Structurally truncates oversized arrays (`24 KiB` default cap with 10% headroom, returning `{data, truncated, returnedCount, totalCount, hint, sourceField?, preservedFields?}` to keep bounded scalar pagination cursors/flags) before scanning surviving trees with linear-time Google RE2J patterns (`email`, `phone`, `jwt`, `bearer`, custom patterns) and identifier-segment `field-names` matching with configurable `exclude-field-names`.
+- **Observability & Standardized MCP Errors:** Single-line ECS JSON audit logs (`TOOL_ATTEMPT`, `TOOL_RESULT`, `TOOL_DENIED`, `OAUTH_*`, `OAUTH_KEYS_ROTATED`, `AUTH_REJECTED`), Prometheus metrics on internal port `8081` (including `apilink.auth.rejected`), and standardized 6-code MCP `isError: true` payloads (`RATE_LIMITED`, `INVALID_ARGUMENTS`, `REAUTH_REQUIRED`, `RESPONSE_TOO_LARGE`, `REDACTION_FAILED`, `UPSTREAM_ERROR`).
 
 ---
 
@@ -52,7 +52,7 @@ flowchart LR
 - **Java:** 21
 - **Framework:** Spring Boot `4.2.0` + Spring AI `2.1.0` (Stateless WebMVC MCP Server, bounded Tomcat platform threads)
 - **JSON / YAML / Schema:** Jackson 3 (`tools.jackson.*`, `jackson-dataformat-yaml:3.1.8`), `com.networknt:json-schema-validator:3.0.8`
-- **HTTP / Security / Resilience:** Apache HttpClient 5 (`5.6.5`), Bucket4j (`8.23.0`), Google RE2J (`1.8`)
+- **HTTP / Security / Resilience:** Apache HttpClient 5 (`5.6.5`), Bucket4j (`8.23.0`), Caffeine, Google RE2J (`1.8`)
 - **Conditional Persistence:** PostgreSQL 16 + Flyway (`12.11.0`) + Spring `JdbcClient`
 - **Build Tool:** Maven (`org.arrowcast:api-link`, via `./mvnw`)
 
@@ -95,10 +95,11 @@ apilink:
       enabled: true
       mask: "[REDACTED]"
       field-names: [email, phone, ssn, password, secret, token, authorization]
+      exclude-field-names: [nextPageToken, pageToken, continuationToken, cursorToken, tokenCount, maxTokens, emailVerified, phoneVerified, phoneType]
       built-in-patterns: [email, phone, jwt, bearer]
       custom-re2j-patterns: {}
     audit:
-      include-payloads: false # reserved for future releases; raw payloads are never logged in v0.1
+      include-payloads: false # reserved for future releases; raw payloads are never logged
   services:
     shop:
       spec-path: classpath:specs/local-mock-commerce-oas30.yaml
@@ -163,10 +164,10 @@ docker compose up -d postgres
 
 # Build executable JAR and run under local profile (starts LocalMockUpstreamServer on 127.0.0.1:18089)
 ./mvnw -DskipTests clean package
-java -jar target/api-link-0.0.1-SNAPSHOT.jar --spring.profiles.active=local
+java -jar target/api-link-0.2.0-SNAPSHOT.jar --spring.profiles.active=local
 ```
 
-### 3. Verify Health, OAuth 2.0 Linking & Stateless MCP Calls
+### 3. Verify Health, OAuth 2.0 Linking, Key Rotation & Stateless MCP Calls
 
 ```bash
 # 1. Check readiness on management port 8081 (port 8080 /actuator/** returns 403)
@@ -192,6 +193,10 @@ curl -sS -X POST http://127.0.0.1:8080/mcp \
   -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":"2","method":"tools/call","params":{"name":"shop__listOrders","arguments":{}}}'
 
+# 5. (Optional) Batch re-encrypt stored OAuth tokens under active-key-id after key rotation
+curl -sS -X POST http://127.0.0.1:8080/admin/oauth/rotate-keys \
+  -H "Authorization: Bearer local-admin-token-0123456789abcdef0123456789abcd"
+
 # Clean up local Postgres container when done
 docker compose down
 ```
@@ -203,6 +208,7 @@ docker compose down
 - **[`AGENTS.md`](./AGENTS.md)** — Repository-level agent onboarding, quick commands, and non-negotiables.
 - **[`skills/api-link/SKILL.md`](./skills/api-link/SKILL.md)** — ApiLink project guide, Core Engineering & Hygiene Baseline, security guardrails, and pre-PR checklist.
 - **[`docs/designs/apilink-v0.1.md`](./docs/designs/apilink-v0.1.md)** — Reviewed v0.1 architecture, security design, and implementation plan.
+- **[`docs/v0.2-bugs-and-implementation-plan.md`](./docs/v0.2-bugs-and-implementation-plan.md)** — v0.2 bug catalog, hardening design, and implementation plan.
 
 ---
 

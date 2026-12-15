@@ -49,8 +49,9 @@ import tools.jackson.databind.ObjectMapper;
                 "apilink.oauth.enabled=true",
                 "apilink.oauth.public-base-url=http://127.0.0.1:8080",
                 "apilink.oauth.public-endpoint-requests-per-minute=10",
-                "apilink.oauth.active-key-id=v1",
+                "apilink.oauth.active-key-id=v2",
                 "apilink.oauth.encryption-keys.v1=YXBpbGluay1sb2NhbC1kZXYtYWVzLTI1Ni1rZXktMDE=",
+                "apilink.oauth.encryption-keys.v2=YXBpbGluay1sb2NhbC1kZXYtYWVzLTI1Ni1rZXktMDI=",
                 "apilink.security.mcp-bearer-tokens[0]=setup-mcp-token-0123456789abcdef0123456789abcdef",
                 "apilink.security.admin-bearer-tokens[0]=setup-admin-token-0123456789abcdef0123456789abcd",
                 "apilink.services.shop.spec-path=classpath:specs/local-mock-commerce-oas30.yaml",
@@ -112,6 +113,9 @@ class OAuth2SetupFlowIT {
 
     @Autowired
     JdbcTokenVault tokenVault;
+
+    @Autowired
+    org.arrowcast.apilink.spi.TokenCipher tokenCipher;
 
     @Autowired
     JdbcClient jdbcClient;
@@ -230,6 +234,13 @@ class OAuth2SetupFlowIT {
     @Test
     void handlesRfc6749ErrorCallbackWithoutLeakingErrorDescription() throws Exception {
         String launchPath = startFlow("shop");
+
+        // V2 migration: pre-launch row has NULL state_hash and NULL browser_binding_hash
+        Long nullStateRows = jdbcClient.sql(
+                        "SELECT COUNT(*) FROM oauth_pending_flows WHERE state_hash IS NULL AND browser_binding_hash IS NULL")
+                .query(Long.class).single();
+        assertThat(nullStateRows).isEqualTo(1L);
+
         MvcResult launch = mockMvc.perform(get(launchPath).with(req -> {
                     req.setRemoteAddr("10.0.2.1");
                     return req;
@@ -237,8 +248,13 @@ class OAuth2SetupFlowIT {
                 .andExpect(status().isFound())
                 .andReturn();
         Map<String, String> query = parseQuery(URI.create(launch.getResponse().getHeader(HttpHeaders.LOCATION)));
+        Cookie bindingCookie = new Cookie(
+                OAuth2SetupController.BINDING_COOKIE_NAME,
+                extractCookieValue(launch.getResponse().getHeader(HttpHeaders.SET_COOKIE))
+        );
 
-        MvcResult errorRes = mockMvc.perform(get("/oauth/shop/callback")
+        // 1. Forged/cookie-less error callback must NOT delete the legitimate user's pending flow
+        MvcResult unauthenticatedError = mockMvc.perform(get("/oauth/shop/callback")
                         .queryParam("error", "access_denied")
                         .queryParam("error_description", "sensitive-idp-secret-detail")
                         .queryParam("state", query.get("state"))
@@ -251,9 +267,114 @@ class OAuth2SetupFlowIT {
                 .andExpect(header().string("Referrer-Policy", "no-referrer"))
                 .andReturn();
 
-        assertThat(errorRes.getResponse().getContentAsString()).doesNotContain("sensitive-idp-secret-detail");
+        assertThat(unauthenticatedError.getResponse().getContentAsString()).doesNotContain("sensitive-idp-secret-detail");
+        Long stillPending = jdbcClient.sql("SELECT COUNT(*) FROM oauth_pending_flows").query(Long.class).single();
+        assertThat(stillPending).isEqualTo(1L);
+
+        // 2. Error callback WITH matching browser-binding cookie cleanly deletes the pending flow and clears cookie
+        MvcResult boundError = mockMvc.perform(get("/oauth/shop/callback")
+                        .queryParam("error", "access_denied")
+                        .queryParam("error_description", "sensitive-idp-secret-detail")
+                        .queryParam("state", query.get("state"))
+                        .cookie(bindingCookie)
+                        .with(req -> {
+                            req.setRemoteAddr("10.0.2.1");
+                            return req;
+                        }))
+                .andExpect(status().isBadRequest())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"))
+                .andReturn();
+
+        assertThat(boundError.getResponse().getContentAsString()).doesNotContain("sensitive-idp-secret-detail");
+        assertThat(boundError.getResponse().getHeader(HttpHeaders.SET_COOKIE)).contains("Max-Age=0");
         Long remaining = jdbcClient.sql("SELECT COUNT(*) FROM oauth_pending_flows").query(Long.class).single();
         assertThat(remaining).isZero();
+    }
+
+    @Test
+    void rotatesTokenVaultRowsToActiveEncryptionKeyAndEnforcesAdminAuth() throws Exception {
+        // Seed a token encrypted under the old key "v1"
+        org.arrowcast.apilink.spi.TokenCipher.EncryptedPayload encAccess = tokenCipher.encrypt(
+                "v1",
+                "legacy-access-secret".getBytes(StandardCharsets.UTF_8),
+                AesGcmKeyRingTokenCipher.accessTokenAad("default", "shop")
+        );
+        org.arrowcast.apilink.spi.TokenCipher.EncryptedPayload encRefresh = tokenCipher.encrypt(
+                "v1",
+                "legacy-refresh-secret".getBytes(StandardCharsets.UTF_8),
+                AesGcmKeyRingTokenCipher.refreshTokenAad("default", "shop")
+        );
+        tokenVault.upsertInitialToken(new OAuthTokenRecord(
+                "default",
+                "shop",
+                OAuthTokenRecord.Status.ACTIVE,
+                "v1",
+                encAccess.iv(),
+                encAccess.ciphertext(),
+                encRefresh.iv(),
+                encRefresh.ciphertext(),
+                "Bearer",
+                "orders.read",
+                java.time.Instant.now().plusSeconds(3600),
+                java.time.Instant.now().plusSeconds(86400),
+                null,
+                0L,
+                java.time.Instant.now()
+        ));
+
+        // Runtime MCP token must be rejected with 401
+        mockMvc.perform(post("/admin/oauth/rotate-keys")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + MCP_TOKEN))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string(HttpHeaders.WWW_AUTHENTICATE, "Bearer"));
+
+        // Admin token rotates the v1 row to active key v2
+        MvcResult firstRotate = mockMvc.perform(post("/admin/oauth/rotate-keys")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andReturn();
+        JsonNode firstBody = objectMapper.readTree(firstRotate.getResponse().getContentAsString());
+        assertThat(firstBody.get("activeKeyId").asString()).isEqualTo("v2");
+        assertThat(firstBody.get("rotatedCount").intValue()).isEqualTo(1);
+        assertThat(firstBody.get("skippedCount").intValue()).isZero();
+        assertThat(firstBody.get("failedCount").intValue()).isZero();
+
+        OAuthTokenRecord rotated = tokenVault.findToken(OwnerServiceKey.forDefaultOwner("shop")).orElseThrow();
+        assertThat(rotated.keyId()).isEqualTo("v2");
+        assertThat(rotated.version()).isEqualTo(1L);
+
+        // Verify decryption succeeds using ONLY v2 (proving v1 can be retired safely)
+        AesGcmKeyRingTokenCipher v2OnlyCipher = new AesGcmKeyRingTokenCipher(
+                Map.of("v2", "YXBpbGluay1sb2NhbC1kZXYtYWVzLTI1Ni1rZXktMDI=")
+        );
+        String decryptedAccess = new String(
+                v2OnlyCipher.decrypt(
+                        rotated.keyId(), rotated.accessTokenIv(), rotated.accessTokenCt(),
+                        AesGcmKeyRingTokenCipher.accessTokenAad("default", "shop")
+                ),
+                StandardCharsets.UTF_8
+        );
+        String decryptedRefresh = new String(
+                v2OnlyCipher.decrypt(
+                        rotated.keyId(), rotated.refreshTokenIv(), rotated.refreshTokenCt(),
+                        AesGcmKeyRingTokenCipher.refreshTokenAad("default", "shop")
+                ),
+                StandardCharsets.UTF_8
+        );
+        assertThat(decryptedAccess).isEqualTo("legacy-access-secret");
+        assertThat(decryptedRefresh).isEqualTo("legacy-refresh-secret");
+
+        // Second invocation is idempotent (no remaining non-v2 rows)
+        MvcResult secondRotate = mockMvc.perform(post("/admin/oauth/rotate-keys")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode secondBody = objectMapper.readTree(secondRotate.getResponse().getContentAsString());
+        assertThat(secondBody.get("rotatedCount").intValue()).isZero();
+        assertThat(secondBody.get("skippedCount").intValue()).isZero();
+        assertThat(secondBody.get("failedCount").intValue()).isZero();
     }
 
     @Test

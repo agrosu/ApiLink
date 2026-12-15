@@ -225,7 +225,7 @@ public class OpenApiCatalogLoader {
         String description = compactor.truncateDescription(rawDesc);
 
         List<OpenApiParameterSpec> mergedParams = mergeParameters(
-                pathLevelParams, opNode.get("parameters"), rootDoc, compactor);
+                toolName, pathLevelParams, opNode.get("parameters"), rootDoc, compactor);
 
         RequestBodyCompiled body = compileRequestBody(serviceId, toolName, opNode.get("requestBody"), rootDoc, compactor);
 
@@ -246,18 +246,20 @@ public class OpenApiCatalogLoader {
     }
 
     private List<OpenApiParameterSpec> mergeParameters(
+            String toolName,
             JsonNode pathLevelParams,
             JsonNode opLevelParams,
             JsonNode rootDoc,
             SelectiveSchemaCompactor compactor
     ) {
         Map<String, OpenApiParameterSpec> byKey = new LinkedHashMap<>();
-        collectParameters(pathLevelParams, rootDoc, compactor, byKey);
-        collectParameters(opLevelParams, rootDoc, compactor, byKey);
+        collectParameters(toolName, pathLevelParams, rootDoc, compactor, byKey);
+        collectParameters(toolName, opLevelParams, rootDoc, compactor, byKey);
         return List.copyOf(byKey.values());
     }
 
     private void collectParameters(
+            String toolName,
             JsonNode paramsNode,
             JsonNode rootDoc,
             SelectiveSchemaCompactor compactor,
@@ -287,7 +289,7 @@ public class OpenApiCatalogLoader {
             boolean required = "path".equals(location)
                     || (param.has("required") && param.get("required").booleanValue());
             Map<String, Object> schema = param.has("schema")
-                    ? compactor.compact(param.get("schema"), rootDoc)
+                    ? compactor.compact(param.get("schema"), rootDoc, toolName, location + "." + name)
                     : Map.of("type", "string");
 
             String dedupKey = location + ":" + name;
@@ -342,7 +344,7 @@ public class OpenApiCatalogLoader {
         }
 
         Map<String, Object> schema = mediaObject.has("schema")
-                ? compactor.compact(mediaObject.get("schema"), rootDoc)
+                ? compactor.compact(mediaObject.get("schema"), rootDoc, toolName, "body")
                 : Map.of("type", "object");
 
         return new RequestBodyCompiled(selectedMediaType, required, schema);
