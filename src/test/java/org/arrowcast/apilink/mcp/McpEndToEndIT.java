@@ -158,6 +158,35 @@ class McpEndToEndIT {
     }
 
     @Test
+    void initializeHandshakeAdvertisesProxyIdentityCapabilitiesAndInstructions() {
+        ResponseEntity<String> res = postMcp(MCP_TOKEN, null, Map.of(
+                "jsonrpc", "2.0",
+                "id", 1,
+                "method", "initialize",
+                "params", Map.of(
+                        "protocolVersion", "2025-03-26",
+                        "capabilities", Map.of(),
+                        "clientInfo", Map.of("name", "test", "version", "1")
+                )
+        ));
+
+        assertThat(res.getStatusCode().value()).isEqualTo(200);
+        JsonNode result = objectMapper.readTree(res.getBody()).path("result");
+        assertThat(result.path("protocolVersion").asString()).isEqualTo("2025-03-26");
+        assertThat(result.path("serverInfo").path("name").asString()).isEqualTo("apilink-mcp-proxy");
+        assertThat(result.path("serverInfo").path("version").asString()).isEqualTo("1.0.0");
+        JsonNode caps = result.path("capabilities");
+        assertThat(caps.has("completions")).isTrue();
+        assertThat(caps.path("prompts").path("listChanged").booleanValue()).isFalse();
+        assertThat(caps.path("resources").path("subscribe").booleanValue()).isFalse();
+        assertThat(caps.path("resources").path("listChanged").booleanValue()).isTrue();
+        assertThat(caps.path("tools").path("listChanged").booleanValue()).isTrue();
+        assertThat(result.path("instructions").asString())
+                .startsWith("This server is a policy-enforced MCP proxy over OpenAPI services.")
+                .contains("5. If an upstream call returns 403 or 404");
+    }
+
+    @Test
     void listsCompiledAllowlistedToolsAndExcludesDestructiveOrUnoptedOperations() {
         ResponseEntity<String> res = postMcp(MCP_TOKEN, null, Map.of(
                 "jsonrpc", "2.0",
