@@ -1,7 +1,7 @@
 # ApiLink v0.2 — First Real-World OpenAPI-to-MCP Connector & Operator UX
 
 *   **Author:** agrosu
-*   **Status:** Reviewed Implementation Plan (EGM Hardened — Baseline Hardening Merged, Phases 1–4 Ready)
+*   **Status:** Implemented & Verified (Stage A Hardening + Stage B Phases 1–4 Complete)
 *   **Date:** 2026-12-17
 *   **Predecessor:** [`docs/designs/apilink-v0.1.md`](./apilink-v0.1.md) (`v0.1` — Implemented & Verified)
 *   **Target Release:** `v0.2.0` (`org.arrowcast:api-link`, package `org.arrowcast.apilink`)

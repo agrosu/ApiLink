@@ -171,12 +171,27 @@ public final class McpRequestGuardFilter extends OncePerRequestFilter {
         return out.toByteArray();
     }
 
-    private static String resolveCorrelationId(HttpServletRequest request) {
-        String header = request.getHeader("X-Correlation-Id");
-        if (header != null && !header.isBlank()) {
-            String cleaned = header.replace('\r', ' ').replace('\n', ' ').trim();
-            if (!cleaned.isEmpty()) {
-                return cleaned.length() > 128 ? cleaned.substring(0, 128) : cleaned;
+    /**
+     * Resolves and sanitizes an inbound {@code X-Correlation-Id} header (stripping control
+     * characters and capping length at 128 chars), generating a random UUID when absent or blank.
+     */
+    public static String resolveCorrelationId(HttpServletRequest request) {
+        if (request != null) {
+            String header = request.getHeader("X-Correlation-Id");
+            if (header != null && !header.isBlank()) {
+                StringBuilder sb = new StringBuilder(Math.min(header.length(), 128));
+                for (int i = 0; i < header.length(); i++) {
+                    char ch = header.charAt(i);
+                    if (ch < 0x20 || ch == 0x7F || ch == '\u2028' || ch == '\u2029') {
+                        sb.append(' ');
+                    } else {
+                        sb.append(ch);
+                    }
+                }
+                String cleaned = sb.toString().trim();
+                if (!cleaned.isEmpty()) {
+                    return cleaned.length() > 128 ? cleaned.substring(0, 128) : cleaned;
+                }
             }
         }
         return UUID.randomUUID().toString();

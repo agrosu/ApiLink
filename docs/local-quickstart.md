@@ -8,8 +8,11 @@ Step-by-step guide to running **ApiLink** locally, connecting an existing OpenAP
 
 | Port / Endpoint | Purpose | Auth |
 | :--- | :--- | :--- |
-| `http://127.0.0.1:8080/mcp` | Stateless Streamable HTTP MCP server (`POST`) | `Authorization: Bearer <mcp-token>` |
+| `http://127.0.0.1:8080/mcp` | Stateless Streamable HTTP MCP server (`POST`, plus opt-in `OPTIONS` CORS preflight) | `Authorization: Bearer <mcp-token>` |
+| `http://127.0.0.1:8080/admin/services` | Always-on secret-free service & active tool catalog (`GET`) | `Authorization: Bearer <admin-token>` |
+| `http://127.0.0.1:8080/admin/oauth/status` | Ciphertext-free OAuth vault link & key-rotation status (`GET`, requires `apilink.oauth.enabled=true`) | `Authorization: Bearer <admin-token>` |
 | `http://127.0.0.1:8080/admin/oauth/{serviceId}/start` | Start headless OAuth 2.0 link flow (`POST`, requires `apilink.oauth.enabled=true`) | `Authorization: Bearer <admin-token>` |
+| `http://127.0.0.1:8080/admin/oauth/{serviceId}` | Idempotently unlink OAuth tokens & pending flows (`DELETE`, requires `apilink.oauth.enabled=true`) | `Authorization: Bearer <admin-token>` |
 | `http://127.0.0.1:8080/admin/oauth/rotate-keys` | Re-encrypt stored OAuth tokens under `active-key-id` (`POST`) | `Authorization: Bearer <admin-token>` |
 | `http://127.0.0.1:8080/oauth/launch/{ticket}` | One-time browser redirect to IdP (`GET`) | One-time ticket |
 | `http://127.0.0.1:8080/oauth/{serviceId}/callback` | OAuth 2.0 callback (`GET`) | Browser-binding cookie + state |
@@ -81,9 +84,9 @@ The `local` profile (`src/main/resources/application-local.yaml`) preconfigures 
    docker compose down
    ```
 
-### Option B: Lightweight Static-Header Mode (No Docker / No PostgreSQL)
+### Option B: Lightweight Zero-DB Mode (`static-header` or `oauth2-client-credentials`, No Docker / No PostgreSQL)
 
-When all configured upstream services use `type: static-header` and `apilink.oauth.enabled: false` (the default in `src/main/resources/application.yaml`), ApiLink suppresses JDBC/DataSource/Flyway auto-configuration and boots with **zero database dependencies**.
+When all configured upstream services use `type: static-header` or `type: oauth2-client-credentials` and `apilink.oauth.enabled: false` (the default in `src/main/resources/application.yaml`), ApiLink suppresses JDBC/DataSource/Flyway auto-configuration and boots with **zero database dependencies**.
 
 ```bash
 export APILINK_MCP_TOKEN="$(openssl rand -hex 24)"
@@ -197,7 +200,54 @@ apilink:
      -H "Authorization: Bearer $APILINK_ADMIN_TOKEN"
    ```
 
-### Step 4: Launch ApiLink with your service configuration
+#### Example C: Machine-to-Machine OAuth 2.0 (`oauth2-client-credentials`, Zero-DB)
+
+Use `oauth2-client-credentials` for RFC 6749 §4.4 M2M APIs without standing up PostgreSQL (`apilink.oauth.enabled: false`):
+
+```yaml
+apilink:
+  services:
+    billing:
+      spec-path: file:./specs/billing-oas30.json
+      spec-sha256: "<64-char-sha256-hex>"
+      base-url: https://api.billing.example.com
+      allowed-hosts:
+        - api.billing.example.com
+        - auth.billing.example.com
+      default-headers:
+        Accept: application/vnd.billing+json
+      auth:
+        type: oauth2-client-credentials
+        token-url: https://auth.billing.example.com/oauth/token
+        client-id: ${BILLING_CLIENT_ID}
+        client-secret: ${BILLING_CLIENT_SECRET}
+        client-auth-method: client_secret_basic # client_secret_basic | client_secret_post
+        scopes: [invoices.read]
+        extra-token-params:
+          audience: https://api.billing.example.com
+      expose:
+        operation-ids:
+          - v1.invoices.list
+        tool-name-aliases:
+          - selector: "v1.invoices.list"
+            alias: "listInvoices"
+        response-projections:
+          billing__listInvoices:
+            include-fields: [items[].id, items[].status, next_token]
+```
+
+### Step 4: Dry-Run Validate & Launch ApiLink
+
+Validate your YAML, `spec-sha256`, aliases, response projections, and JSON Schemas without opening ports or connecting to PostgreSQL:
+
+```bash
+java -jar target/api-link-0.2.0-SNAPSHOT.jar \
+  --spring.profiles.active=local \
+  --spring.config.additional-location=file:./local-services.yaml \
+  --apilink.validate-only=true
+```
+
+Then start ApiLink:
 
 ```bash
 ./mvnw spring-boot:run \
@@ -207,17 +257,18 @@ apilink:
 
 ### Startup & Governance Rules to Keep in Mind
 
-- **Tool Naming:** Tools are compiled as `<serviceId>__<operationId>` (or `<serviceId>__<method>_<sanitized_path>` when `operationId` is absent). The final name must match `^[a-zA-Z0-9_-]{1,64}$`.
+- **Tool Naming & Aliases:** Tools are compiled as `<serviceId>__<sanitized_operationId>` (non-alphanumeric characters like `/`, `.`, `:` normalize to `_`), or `<serviceId>__<alias>` when mapped via `expose.tool-name-aliases`, or `<serviceId>__<method>_<sanitized_path>` when `operationId` is absent. The final name must match `^[a-zA-Z0-9_-]{1,64}$`.
 - **Method Policy:**
   - `GET` / `HEAD`: classified as `READ`.
   - `POST` / `PUT` / `PATCH`: classified as `WRITE` and omitted unless explicitly listed in `expose.enabled-write-tools` (or `POST` explicitly listed in `expose.read-overrides`).
   - `DELETE`: hard-banned at boot and cannot be enabled.
-- **No Dangling Selectors:** Every entry in `operation-ids`, `read-overrides`, and `enabled-write-tools` must match an operation in the spec, or startup fails closed.
+- **No Dangling Selectors:** Every entry in `operation-ids`, `read-overrides`, `enabled-write-tools`, `tool-name-aliases`, and `response-projections` must match an active compiled operation in the same service, or startup fails closed.
 - **SSRF & Localhost Rules:**
   - Under the `local` profile (`local & !prod`), `http://` and loopback (`127.0.0.1`, `::1`) are allowed so ApiLink can proxy APIs running on your local machine.
   - Private LAN CIDRs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and cloud metadata ranges (`169.254.0.0/16`) are **always blocked**.
   - Outside the `local` profile, `https://` is mandatory and raw IP literals are rejected.
-- **Supported Request Body Media Types:** `application/json` and `application/x-www-form-urlencoded`.
+- **Supported Request Body Media Types:** `application/json`, `application/*+json` (such as `application/merge-patch+json` and `application/vnd.api+json`), and `application/x-www-form-urlencoded`.
+- **Query Array Serialization:** Honors OpenAPI `style: form, explode: true` (repeated keys) and `explode: false` (comma-delimited per-item RFC 3986 encoding), with a `8192`-byte resolved URI cap.
 
 ---
 
@@ -232,7 +283,7 @@ apilink:
 | **Authorization Header** | `Authorization: Bearer local-mcp-token-0123456789abcdef0123456789abcdef` |
 | **Required Request Headers** | `Content-Type: application/json` and `Accept: application/json, text/event-stream` |
 
-> **Browser `Origin` Allowlist:** If a browser-based client sends an `Origin` header, `McpRequestGuardFilter` rejects it with `403 DISALLOWED_MCP_ORIGIN` unless that origin is explicitly added to `apilink.security.allowed-mcp-origins` (e.g. `["http://localhost:6274"]`).
+> **Opt-In Browser CORS (`apilink.security.allowed-mcp-origins`):** CORS is disabled by default (`[]`). When you add exact origins (e.g. `["http://127.0.0.1:5173"]` in `local` profile, or `https://...` in prod—no `*`, `"null"`, or paths), `McpCorsFilter` enables pre-auth `OPTIONS /mcp` preflights (`204`) and `Access-Control-Allow-Origin` strictly on `/mcp/**` (never on `/admin/**` or `/oauth/**`). Browser-direct `/mcp` is intended for local single-owner dev or trusted internal origins; public multi-user web apps must front `/mcp` with a Backend-for-Frontend (BFF) proxy holding `APILINK_MCP_TOKEN`.
 
 ### A. AI & IDE MCP Clients (Cursor, VS Code, JetBrains, Windsurf)
 

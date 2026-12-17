@@ -5,7 +5,7 @@ Guide for AI coding agents working in the **ApiLink** repository (`org.arrowcast
 ## Start Here
 
 - **Project Skill:** Read [`skills/api-link/SKILL.md`](skills/api-link/SKILL.md) for repo layout, build/test commands, **The Core Engineering & Hygiene Baseline**, security guardrails, and pre-PR checks.
-- **Architecture Design:** See [`docs/designs/apilink-v0.1.md`](docs/designs/apilink-v0.1.md) for the v0.1 architecture, security invariants, and configuration contract.
+- **Architecture Design:** See [`docs/designs/apilink-v0.1.md`](docs/designs/apilink-v0.1.md) (v0.1 security kernel) and [`docs/designs/apilink-v0.2.md`](docs/designs/apilink-v0.2.md) (v0.2 real-world OpenAPI engine, M2M OAuth, admin lifecycle APIs, opt-in `/mcp` CORS, and bootless validation).
 
 ## Quick Commands
 
@@ -13,6 +13,7 @@ Guide for AI coding agents working in the **ApiLink** repository (`org.arrowcast
 ./mvnw verify          # Run unit & Testcontainers integration tests
 ./mvnw spring-boot:run -Dspring-boot.run.profiles=local # Start locally (with docker compose postgres)
 ./mvnw clean package   # Build executable JAR (target/api-link-0.2.0-SNAPSHOT.jar)
+java -jar target/api-link-0.2.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true # Bootless dry-run validation
 ```
 
 ## Non-Negotiables

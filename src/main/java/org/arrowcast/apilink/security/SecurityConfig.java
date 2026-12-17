@@ -41,8 +41,8 @@ import tools.jackson.databind.ObjectMapper;
 /**
  * Configures three ordered stateless Spring Security filter chains:
  * <ol>
- *     <li>{@code @Order(1)} {@code /mcp/**} — runtime MCP bearer authentication, origin/body guard, and unknown-tool audit</li>
- *     <li>{@code @Order(2)} {@code /admin/oauth/**} — admin OAuth setup bearer authentication</li>
+ *     <li>{@code @Order(1)} {@code /mcp/**} — opt-in pre-auth CORS, runtime MCP bearer authentication, origin/body guard, and unknown-tool audit</li>
+ *     <li>{@code @Order(2)} {@code /admin/**} — admin introspection and OAuth setup bearer authentication</li>
  *     <li>{@code @Order(3)} catch-all — permits {@code /oauth/launch/*}, {@code /oauth/*\/callback},
  *         and Actuator endpoints strictly on the dedicated management server namespace; denies all else ({@code 403})</li>
  * </ol>
@@ -64,6 +64,10 @@ public class SecurityConfig {
             ObjectMapper objectMapper,
             AuditLogger auditLogger
     ) throws Exception {
+        McpCorsFilter corsFilter = new McpCorsFilter(
+                properties.security().allowedMcpOrigins(),
+                auditLogger
+        );
         BearerTokenAuthFilter mcpAuthFilter = new BearerTokenAuthFilter(
                 properties.security().mcpBearerTokens(), "runtime-token", ROLE_MCP);
         McpRequestGuardFilter requestGuardFilter = new McpRequestGuardFilter(
@@ -81,7 +85,8 @@ public class SecurityConfig {
                 .formLogin(AbstractHttpConfigurer::disable)
                 .logout(AbstractHttpConfigurer::disable)
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                .addFilterBefore(mcpAuthFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterBefore(corsFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterAfter(mcpAuthFilter, McpCorsFilter.class)
                 .addFilterAfter(requestGuardFilter, AuthorizationFilter.class)
                 .addFilterAfter(auditFilter, McpRequestGuardFilter.class)
                 .authorizeHttpRequests(auth -> auth.anyRequest().hasAuthority(ROLE_MCP))
@@ -96,7 +101,7 @@ public class SecurityConfig {
 
     @Bean
     @Order(2)
-    public SecurityFilterChain adminOAuthSecurityFilterChain(
+    public SecurityFilterChain adminSecurityFilterChain(
             HttpSecurity http,
             ApiLinkProperties properties,
             AuditLogger auditLogger
@@ -105,7 +110,7 @@ public class SecurityConfig {
                 properties.security().adminBearerTokens(), "admin-token", ROLE_ADMIN);
 
         return http
-                .securityMatcher("/admin/oauth/**")
+                .securityMatcher("/admin", "/admin/**")
                 .csrf(AbstractHttpConfigurer::disable)
                 .httpBasic(AbstractHttpConfigurer::disable)
                 .formLogin(AbstractHttpConfigurer::disable)

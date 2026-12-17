@@ -951,6 +951,273 @@ class OpenApiCatalogLoaderTest {
         }
     }
 
+    @Test
+    void parsesJsonSpecsViaJsonMapperIncludingBomAndMultiMegabyteSpec() throws Exception {
+        // Build a >2 MiB OpenAPI 3.0 JSON spec with UTF-8 BOM + unused schemas to verify JsonMapper fast-path
+        StringBuilder sb = new StringBuilder(2_300_000);
+        sb.append("{\"openapi\":\"3.0.3\",\"info\":{\"title\":\"Large JSON Spec\",\"version\":\"1.0.0\"},");
+        sb.append("\"paths\":{\"/tweets\":{\"get\":{\"operationId\":\"listTweets\",\"parameters\":[");
+        sb.append("{\"name\":\"tweet.fields\",\"in\":\"query\",\"style\":\"form\",\"explode\":false,");
+        sb.append("\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}");
+        sb.append("],\"responses\":{\"200\":{\"description\":\"OK\"}}}}},\"components\":{\"schemas\":{");
+        String filler = "d".repeat(1000);
+        for (int i = 0; i < 2100; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append("\"Unused").append(i).append("\":{\"type\":\"string\",\"description\":\"").append(filler).append("\"}");
+        }
+        sb.append("}}}");
+
+        byte[] jsonBytes = sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] withBom = new byte[jsonBytes.length + 3];
+        withBom[0] = (byte) 0xEF;
+        withBom[1] = (byte) 0xBB;
+        withBom[2] = (byte) 0xBF;
+        System.arraycopy(jsonBytes, 0, withBom, 3, jsonBytes.length);
+
+        assertThat(OpenApiCatalogLoader.isJsonSpec("file:/tmp/spec.json", jsonBytes)).isTrue();
+        assertThat(OpenApiCatalogLoader.isJsonSpec("file:/tmp/spec.spec", withBom)).isTrue();
+        assertThat(OpenApiCatalogLoader.isJsonSpec("file:/tmp/spec.yaml", "openapi: 3.0.3".getBytes())).isFalse();
+
+        Path tempJson = Files.createTempFile("apilink-large-json-", ".json");
+        try {
+            Files.write(tempJson, withBom);
+            ApiLinkProperties props = propertiesForSpec(
+                    tempJson.toUri().toString(),
+                    OpenApiCatalogLoader.sha256Hex(withBom),
+                    List.of("listTweets"), List.of(), List.of());
+
+            Map<String, OpenApiOperationSpec> catalog = new OpenApiCatalogLoader(props, new DefaultResourceLoader()).loadAll();
+            OpenApiOperationSpec op = catalog.get("payments__listTweets");
+            assertThat(op).isNotNull();
+            assertThat(op.parameters()).hasSize(1);
+            assertThat(op.parameters().getFirst().name()).isEqualTo("tweet.fields");
+            assertThat(op.parameters().getFirst().style()).isEqualTo("form");
+            assertThat(op.parameters().getFirst().explode()).isFalse();
+        } finally {
+            Files.deleteIfExists(tempJson);
+        }
+    }
+
+    @Test
+    void rejectsUnsupportedQueryParameterStyleAtBoot() throws Exception {
+        String deepObjectSpec = """
+                openapi: "3.0.3"
+                info: { title: Bad Style, version: "1.0.0" }
+                paths:
+                  /search:
+                    get:
+                      operationId: searchItems
+                      parameters:
+                        - name: filter
+                          in: query
+                          style: deepObject
+                          explode: true
+                          schema: { type: object }
+                      responses:
+                        "200": { description: OK }
+                """;
+        Path tempSpec = Files.createTempFile("apilink-bad-style-", ".yaml");
+        try {
+            byte[] bytes = deepObjectSpec.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            Files.write(tempSpec, bytes);
+            ApiLinkProperties props = propertiesForSpec(
+                    tempSpec.toUri().toString(), OpenApiCatalogLoader.sha256Hex(bytes),
+                    List.of("searchItems"), List.of(), List.of());
+            assertThatThrownBy(() -> new OpenApiCatalogLoader(props, new DefaultResourceLoader()).loadAll())
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Unsupported query parameter style")
+                    .hasMessageContaining("deepObject");
+        } finally {
+            Files.deleteIfExists(tempSpec);
+        }
+    }
+
+    @Test
+    void sanitizesOperationIdsResolvesAliasesDetectsPreFilterCollisionsSupportsPlusJsonAndValidatesProjections()
+            throws Exception {
+        String realWorldSpec = """
+                openapi: "3.0.3"
+                info: { title: Real World Spec, version: "1.0.0" }
+                paths:
+                  /repos/{owner}/{repo}:
+                    get:
+                      operationId: repos/get
+                      parameters:
+                        - name: owner
+                          in: path
+                          required: true
+                          schema: { type: string }
+                        - name: repo
+                          in: path
+                          required: true
+                          schema: { type: string }
+                      responses:
+                        "200": { description: OK }
+                    patch:
+                      operationId: repos/update
+                      parameters:
+                        - name: owner
+                          in: path
+                          required: true
+                          schema: { type: string }
+                        - name: repo
+                          in: path
+                          required: true
+                          schema: { type: string }
+                      requestBody:
+                        required: true
+                        content:
+                          application/merge-patch+json:
+                            schema:
+                              type: object
+                              properties: { description: { type: string } }
+                      responses:
+                        "200": { description: OK }
+                  /customers:
+                    get:
+                      operationId: v1.customers.list
+                      responses:
+                        "200": { description: OK }
+                    post:
+                      operationId: v1.customers.create
+                      requestBody:
+                        required: true
+                        content:
+                          application/vnd.api+json:
+                            schema:
+                              type: object
+                              properties: { name: { type: string } }
+                      responses:
+                        "201": { description: Created }
+                  /collide:
+                    post:
+                      operationId: repos.get
+                      responses:
+                        "200": { description: OK }
+                  /empty-id:
+                    get:
+                      operationId: "///"
+                      responses:
+                        "200": { description: OK }
+                """;
+        Path tempSpec = Files.createTempFile("apilink-real-world-", ".yaml");
+        try {
+            byte[] bytes = realWorldSpec.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            Files.write(tempSpec, bytes);
+            String sha = OpenApiCatalogLoader.sha256Hex(bytes);
+
+            // 1. Sanitization + explicit alias + +json bodies + valid service-local projection
+            ApiLinkProperties validProps = propertiesForSpec(
+                    tempSpec.toUri().toString(), sha,
+                    new ApiLinkProperties.ExposeConfig(
+                            List.of("repos/get", "repos/update", "v1.customers.list", "v1.customers.create"),
+                            List.of(),
+                            List.of("payments__repos_update", "payments__createCustomer"),
+                            List.of(
+                                    new ApiLinkProperties.ToolNameAlias("repos/get", "getRepo"),
+                                    new ApiLinkProperties.ToolNameAlias("v1.customers.create", "createCustomer")
+                            ),
+                            Map.of("payments__getRepo", new ApiLinkProperties.ResponseProjectionConfig(
+                                    List.of("id", "full_name"), List.of()))
+                    ));
+            Map<String, OpenApiOperationSpec> catalog =
+                    new OpenApiCatalogLoader(validProps, new DefaultResourceLoader()).loadAll();
+
+            assertThat(catalog.keySet()).containsExactlyInAnyOrder(
+                    "payments__getRepo",
+                    "payments__repos_update",
+                    "payments__v1_customers_list",
+                    "payments__createCustomer"
+            );
+            assertThat(catalog.get("payments__repos_update").requestBodyContentType())
+                    .isEqualTo("application/merge-patch+json");
+            assertThat(catalog.get("payments__createCustomer").requestBodyContentType())
+                    .isEqualTo("application/vnd.api+json");
+
+            // 2. Empty sanitized operationId fails closed recommending tool-name-aliases
+            ApiLinkProperties emptyIdProps = propertiesForSpec(
+                    tempSpec.toUri().toString(), sha,
+                    new ApiLinkProperties.ExposeConfig(List.of("///"), List.of(), List.of()));
+            assertThatThrownBy(() -> new OpenApiCatalogLoader(emptyIdProps, new DefaultResourceLoader()).loadAll())
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("sanitizes to an empty tool name")
+                    .hasMessageContaining("tool-name-aliases");
+
+            // 3. Pre-filter collision between GET repos/get and un-opted POST repos.get fails closed!
+            ApiLinkProperties collisionProps = propertiesForSpec(
+                    tempSpec.toUri().toString(), sha,
+                    new ApiLinkProperties.ExposeConfig(List.of("repos/get", "repos.get"), List.of(), List.of()));
+            assertThatThrownBy(() -> new OpenApiCatalogLoader(collisionProps, new DefaultResourceLoader()).loadAll())
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Colliding compiled tool name")
+                    .hasMessageContaining("repos/get")
+                    .hasMessageContaining("repos.get");
+
+            // 4. Alias targeting un-opted WRITE fails closed
+            ApiLinkProperties unoptedWriteAlias = propertiesForSpec(
+                    tempSpec.toUri().toString(), sha,
+                    new ApiLinkProperties.ExposeConfig(
+                            List.of("repos/get", "repos/update"),
+                            List.of(),
+                            List.of(),
+                            List.of(new ApiLinkProperties.ToolNameAlias("repos/update", "patchRepo")),
+                            Map.of()
+                    ));
+            assertThatThrownBy(() -> new OpenApiCatalogLoader(unoptedWriteAlias, new DefaultResourceLoader()).loadAll())
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("un-opted WRITE");
+
+            // 5. Dangling / cross-service response-projections key fails closed
+            ApiLinkProperties danglingProj = propertiesForSpec(
+                    tempSpec.toUri().toString(), sha,
+                    new ApiLinkProperties.ExposeConfig(
+                            List.of("v1.customers.list"),
+                            List.of(),
+                            List.of(),
+                            List.of(),
+                            Map.of("other_service__getRepo", new ApiLinkProperties.ResponseProjectionConfig(
+                                    List.of("id"), List.of()))
+                    ));
+            assertThatThrownBy(() -> new OpenApiCatalogLoader(danglingProj, new DefaultResourceLoader()).loadAll())
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("expose.response-projections")
+                    .hasMessageContaining("other_service__getRepo");
+        } finally {
+            Files.deleteIfExists(tempSpec);
+        }
+    }
+
+    private static ApiLinkProperties propertiesForSpec(
+            String specPath,
+            String sha256,
+            ApiLinkProperties.ExposeConfig expose
+    ) {
+        ApiLinkProperties.DefaultsProperties defaults = new ApiLinkProperties.DefaultsProperties(
+                25, 200, 3000, 15000, 1_048_576, 24_576,
+                new ApiLinkProperties.RateLimitProperties(60, 5, 30),
+                ApiLinkProperties.PiiRedactionProperties.standard(),
+                new ApiLinkProperties.AuditProperties(false)
+        );
+        ApiLinkProperties.AuthConfig auth = new ApiLinkProperties.AuthConfig(
+                ApiLinkProperties.AuthConfig.TYPE_STATIC_HEADER,
+                null, null, null, null, null, null, null, null, null, null, null,
+                "X-Api-Key", "", "test-key"
+        );
+        ApiLinkProperties.ServiceConfig service = new ApiLinkProperties.ServiceConfig(
+                specPath, sha256, "https://api.payments.example.com", List.of("api.payments.example.com"),
+                3000, 15000, auth, expose
+        );
+        return new ApiLinkProperties(
+                1,
+                new ApiLinkProperties.SecurityProperties(List.of("m".repeat(32)), List.of("a".repeat(32)), 65536, List.of()),
+                new ApiLinkProperties.OAuthProperties(false, "", 300, 30, "v1", Map.of()),
+                defaults,
+                Map.of("payments", service)
+        );
+    }
+
     private static ApiLinkProperties propertiesForSpec(
             String specPath,
             String sha256,
