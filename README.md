@@ -145,6 +145,8 @@ apilink:
 
 ## Local Verification Guide (Docker Compose + `curl`)
 
+> For a complete walkthrough covering local startup (with or without Docker), connecting an existing OpenAPI 3.x API, and configuring MCP/AI or HTTP API clients, see **[`docs/local-quickstart.md`](./docs/local-quickstart.md)**.
+
 ### Prerequisites
 
 - **JDK 21+**
@@ -207,8 +209,9 @@ docker compose down
 
 - **[`AGENTS.md`](./AGENTS.md)** — Repository-level agent onboarding, quick commands, and non-negotiables.
 - **[`skills/api-link/SKILL.md`](./skills/api-link/SKILL.md)** — ApiLink project guide, Core Engineering & Hygiene Baseline, security guardrails, and pre-PR checklist.
+- **[`docs/local-quickstart.md`](./docs/local-quickstart.md)** — Step-by-step local startup, connecting existing OpenAPI 3.x APIs, and MCP/HTTP client setup.
 - **[`docs/designs/apilink-v0.1.md`](./docs/designs/apilink-v0.1.md)** — Reviewed v0.1 architecture, security design, and implementation plan.
-- **[`docs/v0.2-bugs-and-implementation-plan.md`](./docs/v0.2-bugs-and-implementation-plan.md)** — v0.2 bug catalog, hardening design, and implementation plan.
+- **[`docs/designs/apilink-v0.2.md`](./docs/designs/apilink-v0.2.md)** — Reviewed v0.2 design & implementation plan for the first real-world OpenAPI-to-MCP connector and operator UX.
 
 ---
 

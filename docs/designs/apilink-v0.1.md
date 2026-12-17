@@ -1,6 +1,6 @@
 # ApiLink v0.1 — Vendor-Agnostic Stateful OAuth 2.0 & OpenAPI 3.x MCP Security Gateway
 
-*   **Author:** anatol
+*   **Author:** agrosu
 *   **Status:** Implemented (v0.1 — Phases 0–6 Verified)
 *   **Date:** 2026-11-29
 
