@@ -33,6 +33,7 @@ public final class MockUpstreamServer implements AutoCloseable {
 
     private final AtomicReference<RefreshMode> refreshMode = new AtomicReference<>(RefreshMode.ROTATE_REFRESH);
     private final AtomicInteger tokenExchangeCalls = new AtomicInteger();
+    private final AtomicInteger clientCredentialsCalls = new AtomicInteger();
     private final AtomicInteger refreshCalls = new AtomicInteger();
     private final AtomicInteger refreshSequence = new AtomicInteger();
     private final AtomicInteger openApiCalls = new AtomicInteger();
@@ -41,6 +42,7 @@ public final class MockUpstreamServer implements AutoCloseable {
     private final AtomicReference<Map<String, String>> lastTokenFormParams = new AtomicReference<>(Map.of());
     private final AtomicReference<String> lastAuthHeader = new AtomicReference<>();
     private final AtomicReference<Integer> openApiStatusOverride = new AtomicReference<>(null);
+    private final AtomicReference<Boolean> failNextOpenApiWith401 = new AtomicReference<>(false);
     private final AtomicReference<String> openApiBodyOverride = new AtomicReference<>(null);
     private final AtomicReference<String> retryAfterHeaderOverride = new AtomicReference<>("45");
 
@@ -84,6 +86,10 @@ public final class MockUpstreamServer implements AutoCloseable {
         this.openApiStatusOverride.set(status);
     }
 
+    public void setFailNextOpenApiWith401(boolean failOnce) {
+        this.failNextOpenApiWith401.set(failOnce);
+    }
+
     public void setOpenApiBodyOverride(String body) {
         this.openApiBodyOverride.set(body);
     }
@@ -94,17 +100,23 @@ public final class MockUpstreamServer implements AutoCloseable {
 
     public void resetCounters() {
         tokenExchangeCalls.set(0);
+        clientCredentialsCalls.set(0);
         refreshCalls.set(0);
         openApiCalls.set(0);
         lastRefreshTokenReceived.set(null);
         lastTokenFormParams.set(Map.of());
         lastAuthHeader.set(null);
         openApiStatusOverride.set(null);
+        failNextOpenApiWith401.set(false);
         openApiBodyOverride.set(null);
     }
 
     public int tokenExchangeCalls() {
         return tokenExchangeCalls.get();
+    }
+
+    public int clientCredentialsCalls() {
+        return clientCredentialsCalls.get();
     }
 
     public int refreshCalls() {
@@ -203,6 +215,22 @@ public final class MockUpstreamServer implements AutoCloseable {
             return;
         }
 
+        if ("client_credentials".equals(grantType)) {
+            int seq = clientCredentialsCalls.incrementAndGet();
+            String scope = form.getOrDefault("scope", "orders.read");
+            // RFC 6749 §4.4.3: client_credentials responses must not include refresh_token
+            String json = """
+                    {
+                      "access_token": "cc-access-%d",
+                      "token_type": "Bearer",
+                      "expires_in": 3600,
+                      "scope": "%s"
+                    }
+                    """.formatted(seq, scope);
+            writeJson(exchange, 200, json);
+            return;
+        }
+
         writeJson(exchange, 400, "{\"error\":\"unsupported_grant_type\"}");
     }
 
@@ -210,6 +238,11 @@ public final class MockUpstreamServer implements AutoCloseable {
         openApiCalls.incrementAndGet();
         lastAuthHeader.set(exchange.getRequestHeaders().getFirst("Authorization"));
         exchange.getResponseHeaders().add("X-Request-Id", "mock-up-req-" + openApiCalls.get());
+
+        if (Boolean.TRUE.equals(failNextOpenApiWith401.getAndSet(false))) {
+            writeJson(exchange, 401, "{\"error\":\"token_expired\"}");
+            return;
+        }
 
         Integer overrideStatus = openApiStatusOverride.get();
         if (overrideStatus != null) {

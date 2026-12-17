@@ -28,6 +28,7 @@ import org.arrowcast.apilink.spi.OwnerServiceKey;
 import org.arrowcast.apilink.spi.RateLimiter;
 import org.arrowcast.apilink.spi.ToolCall;
 import org.arrowcast.apilink.spi.ToolExecutionOutput;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.ResourceAccessException;
 import tools.jackson.databind.JsonNode;
@@ -41,12 +42,17 @@ import tools.jackson.databind.ObjectMapper;
  *     <li>Bucket4j per-service read / atomic multi-bandwidth write rate limiting</li>
  *     <li>Pre-call {@code TOOL_ATTEMPT} audit for {@code WRITE} tools</li>
  *     <li>Credential resolution, {@link OpenApiConnector} execution, and {@code READ}-only OAuth 401 retry-once</li>
- *     <li>{@code 204}/empty handling, error-body sanitization, structural truncate-before-redact (fail-closed)</li>
+ *     <li>{@code 204}/empty handling, error-body sanitization, and fail-closed
+ *         {@code Project -> Truncate -> Redact -> Final Budget} response processing</li>
  *     <li>Post-call structured ECS audit logging &amp; bounded Micrometer metrics</li>
  * </ol>
  */
 @Component
 public class ToolInvocationPipeline {
+
+    public static final Dialect SCHEMA_DIALECT = Dialect.builder(Dialects.getDraft202012())
+            .keyword(new NonValidationKeyword("discriminator"))
+            .build();
 
     private static final int MAX_ERROR_SUMMARY_CHARS = 256;
     private static final int MAX_ERROR_BODY_SAMPLE_BYTES = 16_384;
@@ -58,11 +64,44 @@ public class ToolInvocationPipeline {
     private final OpenApiConnector openApiConnector;
     private final RateLimiter rateLimiter;
     private final CredentialProvider credentialProvider;
+    private final ResponseProjector responseProjector;
     private final JsonTruncator jsonTruncator;
     private final PiiRedactor piiRedactor;
     private final AuditLogger auditLogger;
     private final ObjectMapper objectMapper;
     private final Map<String, Schema> compiledSchemas;
+
+    @Autowired
+    public ToolInvocationPipeline(
+            ApiLinkProperties properties,
+            OpenApiConnector openApiConnector,
+            RateLimiter rateLimiter,
+            CredentialProvider credentialProvider,
+            ResponseProjector responseProjector,
+            JsonTruncator jsonTruncator,
+            PiiRedactor piiRedactor,
+            AuditLogger auditLogger,
+            ObjectMapper objectMapper
+    ) {
+        this.properties = Objects.requireNonNull(properties, "properties must not be null");
+        this.openApiConnector = Objects.requireNonNull(openApiConnector, "openApiConnector must not be null");
+        this.rateLimiter = Objects.requireNonNull(rateLimiter, "rateLimiter must not be null");
+        this.credentialProvider = Objects.requireNonNull(credentialProvider, "credentialProvider must not be null");
+        this.responseProjector = Objects.requireNonNull(responseProjector, "responseProjector must not be null");
+        this.jsonTruncator = Objects.requireNonNull(jsonTruncator, "jsonTruncator must not be null");
+        this.piiRedactor = Objects.requireNonNull(piiRedactor, "piiRedactor must not be null");
+        this.auditLogger = Objects.requireNonNull(auditLogger, "auditLogger must not be null");
+        this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
+
+        SchemaRegistry schemaRegistry = SchemaRegistry.withDialect(SCHEMA_DIALECT);
+        Map<String, Schema> schemas = new LinkedHashMap<>();
+        for (String toolName : openApiConnector.activeToolNames()) {
+            OpenApiOperationSpec op = openApiConnector.findOperation(toolName).orElseThrow();
+            JsonNode schemaNode = objectMapper.valueToTree(op.inputJsonSchema());
+            schemas.put(toolName, schemaRegistry.getSchema(schemaNode));
+        }
+        this.compiledSchemas = Collections.unmodifiableMap(schemas);
+    }
 
     public ToolInvocationPipeline(
             ApiLinkProperties properties,
@@ -74,26 +113,17 @@ public class ToolInvocationPipeline {
             AuditLogger auditLogger,
             ObjectMapper objectMapper
     ) {
-        this.properties = Objects.requireNonNull(properties, "properties must not be null");
-        this.openApiConnector = Objects.requireNonNull(openApiConnector, "openApiConnector must not be null");
-        this.rateLimiter = Objects.requireNonNull(rateLimiter, "rateLimiter must not be null");
-        this.credentialProvider = Objects.requireNonNull(credentialProvider, "credentialProvider must not be null");
-        this.jsonTruncator = Objects.requireNonNull(jsonTruncator, "jsonTruncator must not be null");
-        this.piiRedactor = Objects.requireNonNull(piiRedactor, "piiRedactor must not be null");
-        this.auditLogger = Objects.requireNonNull(auditLogger, "auditLogger must not be null");
-        this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
-
-        Dialect dialect = Dialect.builder(Dialects.getDraft202012())
-                .keyword(new NonValidationKeyword("discriminator"))
-                .build();
-        SchemaRegistry schemaRegistry = SchemaRegistry.withDialect(dialect);
-        Map<String, Schema> schemas = new LinkedHashMap<>();
-        for (String toolName : openApiConnector.activeToolNames()) {
-            OpenApiOperationSpec op = openApiConnector.findOperation(toolName).orElseThrow();
-            JsonNode schemaNode = objectMapper.valueToTree(op.inputJsonSchema());
-            schemas.put(toolName, schemaRegistry.getSchema(schemaNode));
-        }
-        this.compiledSchemas = Collections.unmodifiableMap(schemas);
+        this(
+                properties,
+                openApiConnector,
+                rateLimiter,
+                credentialProvider,
+                new ResponseProjector(properties),
+                jsonTruncator,
+                piiRedactor,
+                auditLogger,
+                objectMapper
+        );
     }
 
     public InvocationResult invoke(ToolCall call) {
@@ -159,7 +189,7 @@ public class ToolInvocationPipeline {
                     ApiLinkException.ErrorCode.RATE_LIMITED.name(), elapsedMs(startNanos), true);
             return new InvocationResult.Denied(
                     ApiLinkException.ErrorCode.RATE_LIMITED,
-                    "Rate limit exceeded for service '" + spec.serviceId() + "'",
+                    "Gateway rate limit exceeded for service '" + spec.serviceId() + "'",
                     true,
                     limitDecision.retryAfterSeconds()
             );
@@ -278,7 +308,7 @@ public class ToolInvocationPipeline {
             long retryAfter = output.retryAfterSeconds().orElse(60L);
             auditLogger.logToolResult(ctx, spec.serviceId(), spec.toolName(), spec.pathTemplate(),
                     spec.actionType(), spec.httpMethod(), ApiLinkException.ErrorCode.RATE_LIMITED.name(),
-                    upstreamReqId, status, elapsedMs(startNanos), upstreamMs, 0, false, 0);
+                    upstreamReqId, status, elapsedMs(startNanos), upstreamMs, 0, false, 0, false, retryAfter);
             return new InvocationResult.Denied(
                     ApiLinkException.ErrorCode.RATE_LIMITED,
                     "Upstream service returned 429 Too Many Requests",
@@ -291,7 +321,7 @@ public class ToolInvocationPipeline {
         if (status < 200 || status >= 300) {
             String sanitizedSummary;
             try {
-                sanitizedSummary = buildSanitizedErrorSummary(status, output.rawBodyBytes());
+                sanitizedSummary = buildSanitizedErrorSummary(spec.serviceId(), status, output.rawBodyBytes());
             } catch (ApiLinkException ex) {
                 auditLogger.logToolResult(ctx, spec.serviceId(), spec.toolName(), spec.pathTemplate(),
                         spec.actionType(), spec.httpMethod(), ex.errorCode().name(),
@@ -347,14 +377,20 @@ public class ToolInvocationPipeline {
             );
         }
 
-        // Truncate BEFORE PII redaction (fail-closed)
-        int maxReturnBytes = properties.defaults().maxResponseReturnBytes();
+        // Project -> Truncate -> Redact -> Final Budget (fail-closed)
+        ApiLinkProperties.ServiceConfig serviceConfig = properties.services().get(spec.serviceId());
+        int maxReturnBytes = serviceConfig != null
+                ? serviceConfig.effectiveMaxResponseReturnBytes(properties.defaults())
+                : properties.defaults().maxResponseReturnBytes();
+        ResponseProjector.ProjectionResult projectionResult;
         JsonTruncator.TruncationOutcome truncationOutcome;
         PiiRedactor.RedactionResult redactionResult;
         JsonTruncator.FinalBudgetResult finalBudget;
         try {
-            truncationOutcome = jsonTruncator.truncate(parsed, maxReturnBytes);
+            projectionResult = responseProjector.project(spec.toolName(), parsed);
+            truncationOutcome = jsonTruncator.truncate(projectionResult.node(), maxReturnBytes);
             redactionResult = piiRedactor.redact(
+                    spec.serviceId(),
                     truncationOutcome.node(),
                     truncationOutcome.truncated() ? truncationOutcome.sourceField() : null);
             finalBudget = jsonTruncator.enforceFinalBudgetWithStatus(
@@ -381,12 +417,13 @@ public class ToolInvocationPipeline {
         auditLogger.logToolResult(ctx, spec.serviceId(), spec.toolName(), spec.pathTemplate(),
                 spec.actionType(), spec.httpMethod(), "ALLOWED",
                 upstreamReqId, status, elapsedMs(startNanos), upstreamMs,
-                redactionResult.redactionCount(), finalBudget.truncated(), finalBytes);
+                redactionResult.redactionCount(), finalBudget.truncated(), finalBytes,
+                projectionResult.projected(), null);
 
         return new InvocationResult.Completed(finalJson, finalBudget.truncated(), redactionResult.redactionCount());
     }
 
-    private String buildSanitizedErrorSummary(int status, byte[] rawBody) {
+    private String buildSanitizedErrorSummary(String serviceId, int status, byte[] rawBody) {
         String prefix = "Upstream returned HTTP " + status;
         if (rawBody == null || rawBody.length == 0) {
             return prefix;
@@ -402,7 +439,7 @@ public class ToolInvocationPipeline {
                 // Not valid JSON despite leading '{' or '[' — fall through to text/HTML sanitization
             }
             if (parsedError != null && !parsedError.isMissingNode()) {
-                PiiRedactor.RedactionResult redactedJson = piiRedactor.redact(parsedError);
+                PiiRedactor.RedactionResult redactedJson = piiRedactor.redact(serviceId, parsedError);
                 String compact = objectMapper.writeValueAsString(redactedJson.node());
                 String cleaned = CONTROL_OR_WHITESPACE.matcher(compact).replaceAll(" ").trim();
                 if (cleaned.isEmpty()) {
@@ -426,7 +463,7 @@ public class ToolInvocationPipeline {
         if (stripped.isEmpty()) {
             return prefix;
         }
-        String redacted = piiRedactor.redactText(stripped);
+        String redacted = piiRedactor.redactText(serviceId, stripped);
         return truncateUtf16Safe(prefix + ": " + redacted, MAX_ERROR_SUMMARY_CHARS);
     }
 

@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 import org.springframework.validation.annotation.Validated;
 
@@ -17,18 +18,35 @@ import org.springframework.validation.annotation.Validated;
 @ConfigurationProperties(prefix = "apilink", ignoreUnknownFields = false)
 public record ApiLinkProperties(
         @DefaultValue("1") Integer schemaVersion,
+        @DefaultValue("false") Boolean validateOnly,
         @DefaultValue SecurityProperties security,
         @DefaultValue OAuthProperties oauth,
         @DefaultValue DefaultsProperties defaults,
         Map<String, ServiceConfig> services
 ) {
 
+    @ConstructorBinding
     public ApiLinkProperties {
         schemaVersion = schemaVersion == null ? 1 : schemaVersion;
+        validateOnly = Boolean.TRUE.equals(validateOnly);
         security = security == null ? new SecurityProperties(List.of(), List.of(), 65536, List.of()) : security;
         oauth = oauth == null ? new OAuthProperties(false, "", 300, 30, "v1", Map.of()) : oauth;
         defaults = defaults == null ? DefaultsProperties.standard() : defaults;
         services = services == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(services));
+    }
+
+    public ApiLinkProperties(
+            Integer schemaVersion,
+            SecurityProperties security,
+            OAuthProperties oauth,
+            DefaultsProperties defaults,
+            Map<String, ServiceConfig> services
+    ) {
+        this(schemaVersion, false, security, oauth, defaults, services);
+    }
+
+    public boolean isValidateOnly() {
+        return Boolean.TRUE.equals(validateOnly);
     }
 
     public record SecurityProperties(
@@ -153,6 +171,7 @@ public record ApiLinkProperties(
         );
         public static final List<String> DEFAULT_EXCLUDE_FIELD_NAMES = List.of(
                 "nextPageToken", "pageToken", "continuationToken", "cursorToken",
+                "next_token", "previous_token", "pagination_token",
                 "tokenCount", "maxTokens", "emailVerified", "phoneVerified", "phoneType",
                 "authorizationsEnabled"
         );
@@ -200,11 +219,31 @@ public record ApiLinkProperties(
             Integer connectTimeoutMs,
             Integer readTimeoutMs,
             AuthConfig auth,
-            ExposeConfig expose
+            ExposeConfig expose,
+            Map<String, String> defaultHeaders,
+            Integer maxResponseReturnBytes,
+            ServiceRateLimitOverride rateLimit,
+            ServicePiiRedactionOverride piiRedaction
     ) {
 
+        @ConstructorBinding
         public ServiceConfig {
             allowedHosts = copyStringList(allowedHosts);
+            defaultHeaders = copyStringMap(defaultHeaders);
+        }
+
+        public ServiceConfig(
+                String specPath,
+                String specSha256,
+                String baseUrl,
+                List<String> allowedHosts,
+                Integer connectTimeoutMs,
+                Integer readTimeoutMs,
+                AuthConfig auth,
+                ExposeConfig expose
+        ) {
+            this(specPath, specSha256, baseUrl, allowedHosts, connectTimeoutMs, readTimeoutMs,
+                    auth, expose, Map.of(), null, null, null);
         }
 
         public int effectiveConnectTimeoutMs(DefaultsProperties defaults) {
@@ -213,6 +252,68 @@ public record ApiLinkProperties(
 
         public int effectiveReadTimeoutMs(DefaultsProperties defaults) {
             return readTimeoutMs != null ? readTimeoutMs : defaults.readTimeoutMs();
+        }
+
+        public int effectiveMaxResponseReturnBytes(DefaultsProperties defaults) {
+            return maxResponseReturnBytes != null ? maxResponseReturnBytes : defaults.maxResponseReturnBytes();
+        }
+
+        public RateLimitProperties effectiveRateLimit(DefaultsProperties defaults) {
+            RateLimitProperties base = defaults.rateLimit();
+            if (rateLimit == null) {
+                return base;
+            }
+            return new RateLimitProperties(
+                    rateLimit.perInstanceReadPerMinute() != null
+                            ? rateLimit.perInstanceReadPerMinute()
+                            : base.perInstanceReadPerMinute(),
+                    rateLimit.perInstanceWritePerMinute() != null
+                            ? rateLimit.perInstanceWritePerMinute()
+                            : base.perInstanceWritePerMinute(),
+                    rateLimit.perInstanceWritePerHour() != null
+                            ? rateLimit.perInstanceWritePerHour()
+                            : base.perInstanceWritePerHour()
+            );
+        }
+
+        public int extraPiiFieldNamesCount() {
+            return piiRedaction == null ? 0 : piiRedaction.extraFieldNames().size();
+        }
+
+        public int extraPiiCustomPatternsCount() {
+            return piiRedaction == null ? 0 : piiRedaction.extraCustomRe2jPatterns().size();
+        }
+
+        @Override
+        public String toString() {
+            return "ServiceConfig[baseUrl=" + baseUrl
+                    + ", allowedHosts=" + allowedHosts
+                    + ", connectTimeoutMs=" + connectTimeoutMs
+                    + ", readTimeoutMs=" + readTimeoutMs
+                    + ", maxResponseReturnBytes=" + maxResponseReturnBytes
+                    + ", defaultHeaderNames=" + defaultHeaders.keySet()
+                    + ", rateLimit=" + rateLimit
+                    + ", piiRedaction=" + piiRedaction
+                    + ", auth=" + auth
+                    + ", expose=" + expose + "]";
+        }
+    }
+
+    public record ServiceRateLimitOverride(
+            Integer perInstanceReadPerMinute,
+            Integer perInstanceWritePerMinute,
+            Integer perInstanceWritePerHour
+    ) {
+    }
+
+    public record ServicePiiRedactionOverride(
+            List<String> extraFieldNames,
+            Map<String, String> extraCustomRe2jPatterns
+    ) {
+
+        public ServicePiiRedactionOverride {
+            extraFieldNames = copyStringList(extraFieldNames);
+            extraCustomRe2jPatterns = copyStringMap(extraCustomRe2jPatterns);
         }
     }
 
@@ -235,6 +336,7 @@ public record ApiLinkProperties(
     ) {
 
         public static final String TYPE_OAUTH2_AUTHORIZATION_CODE = "oauth2-authorization-code";
+        public static final String TYPE_OAUTH2_CLIENT_CREDENTIALS = "oauth2-client-credentials";
         public static final String TYPE_STATIC_HEADER = "static-header";
 
         public AuthConfig {
@@ -245,6 +347,10 @@ public record ApiLinkProperties(
 
         public boolean isOAuth2AuthorizationCode() {
             return TYPE_OAUTH2_AUTHORIZATION_CODE.equals(type);
+        }
+
+        public boolean isOAuth2ClientCredentials() {
+            return TYPE_OAUTH2_CLIENT_CREDENTIALS.equals(type);
         }
 
         public boolean isStaticHeader() {
@@ -289,13 +395,47 @@ public record ApiLinkProperties(
     public record ExposeConfig(
             List<String> operationIds,
             List<String> readOverrides,
-            List<String> enabledWriteTools
+            List<String> enabledWriteTools,
+            List<ToolNameAlias> toolNameAliases,
+            Map<String, ResponseProjectionConfig> responseProjections
     ) {
 
+        @ConstructorBinding
         public ExposeConfig {
             operationIds = copyStringList(operationIds);
             readOverrides = copyStringList(readOverrides);
             enabledWriteTools = copyStringList(enabledWriteTools);
+            toolNameAliases = toolNameAliases == null || toolNameAliases.isEmpty()
+                    ? List.of()
+                    : Collections.unmodifiableList(new java.util.ArrayList<>(toolNameAliases));
+            responseProjections = responseProjections == null || responseProjections.isEmpty()
+                    ? Map.of()
+                    : Collections.unmodifiableMap(new LinkedHashMap<>(responseProjections));
+        }
+
+        public ExposeConfig(
+                List<String> operationIds,
+                List<String> readOverrides,
+                List<String> enabledWriteTools
+        ) {
+            this(operationIds, readOverrides, enabledWriteTools, List.of(), Map.of());
+        }
+    }
+
+    public record ToolNameAlias(
+            String selector,
+            String alias
+    ) {
+    }
+
+    public record ResponseProjectionConfig(
+            List<String> includeFields,
+            List<String> excludeFields
+    ) {
+
+        public ResponseProjectionConfig {
+            includeFields = copyStringList(includeFields);
+            excludeFields = copyStringList(excludeFields);
         }
     }
 

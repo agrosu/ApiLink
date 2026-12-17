@@ -88,6 +88,9 @@ apilink:
         - pageToken
         - continuationToken
         - cursorToken
+        - next_token
+        - previous_token
+        - pagination_token
         - tokenCount
         - maxTokens
         - emailVerified

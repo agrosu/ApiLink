@@ -27,6 +27,7 @@ import org.springframework.core.io.Resource;
 import org.springframework.core.io.ResourceLoader;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.dataformat.yaml.YAMLFactory;
 import tools.jackson.dataformat.yaml.YAMLMapper;
 
@@ -46,18 +47,18 @@ public class OpenApiCatalogLoader {
     private static final Logger log = LoggerFactory.getLogger(OpenApiCatalogLoader.class);
     private static final HexFormat HEX = HexFormat.of();
     private static final Pattern VALID_TOOL_NAME = Pattern.compile("^[a-zA-Z0-9_-]{1,64}$");
+    private static final Pattern VALID_TOOL_SUFFIX = Pattern.compile("^[a-zA-Z0-9_-]+$");
     private static final Pattern PATH_PLACEHOLDER = Pattern.compile("\\{([^}]+)}");
     private static final Set<String> HTTP_METHODS = Set.of(
             "get", "head", "post", "put", "patch", "delete", "options", "trace", "connect"
     );
-    private static final Set<String> SUPPORTED_BODY_MEDIA_TYPES = Set.of(
-            "application/json",
-            "application/x-www-form-urlencoded"
-    );
+    private static final String SUPPORTED_BODY_MEDIA_DESC =
+            "[application/json, application/*+json, application/x-www-form-urlencoded]";
 
     private final ApiLinkProperties properties;
     private final ResourceLoader resourceLoader;
     private final YAMLMapper yamlMapper;
+    private final JsonMapper jsonMapper;
 
     public OpenApiCatalogLoader(ApiLinkProperties properties, ResourceLoader resourceLoader) {
         this.properties = Objects.requireNonNull(properties, "properties must not be null");
@@ -69,6 +70,7 @@ public class OpenApiCatalogLoader {
                         .build())
                 .build();
         this.yamlMapper = YAMLMapper.builder(factory).build();
+        this.jsonMapper = JsonMapper.builder().build();
     }
 
     public Map<String, OpenApiOperationSpec> loadAll() {
@@ -90,13 +92,22 @@ public class OpenApiCatalogLoader {
         return Collections.unmodifiableMap(catalog);
     }
 
+    public Map<String, OpenApiOperationSpec> compileService(
+            String serviceId,
+            ApiLinkProperties.ServiceConfig service
+    ) {
+        SelectiveSchemaCompactor compactor = new SelectiveSchemaCompactor(
+                properties.defaults().maxDescriptionChars());
+        return compileService(serviceId, service, compactor);
+    }
+
     private Map<String, OpenApiOperationSpec> compileService(
             String serviceId,
             ApiLinkProperties.ServiceConfig service,
             SelectiveSchemaCompactor compactor
     ) {
         byte[] specBytes = loadAndVerifyPinnedSpecBytes(serviceId, service);
-        JsonNode rootDoc = parseOpenApiDocument(serviceId, specBytes);
+        JsonNode rootDoc = parseOpenApiDocument(serviceId, service.specPath(), specBytes);
 
         JsonNode pathsNode = rootDoc.get("paths");
         if (pathsNode == null || !pathsNode.isObject() || pathsNode.isEmpty()) {
@@ -111,10 +122,13 @@ public class OpenApiCatalogLoader {
         Set<String> allowlist = new LinkedHashSet<>(expose.operationIds());
         Set<String> readOverrides = new LinkedHashSet<>(expose.readOverrides());
         Set<String> enabledWriteTools = new LinkedHashSet<>(expose.enabledWriteTools());
+        Map<String, String> aliasBySelector = buildAliasMap(serviceId, expose.toolNameAliases());
 
         Set<String> matchedAllowlistSelectors = new LinkedHashSet<>();
         Set<String> matchedReadOverrides = new LinkedHashSet<>();
         Set<String> matchedEnabledWrites = new LinkedHashSet<>();
+        Set<String> matchedAliases = new LinkedHashSet<>();
+        Map<String, String> seenToolNameToSelector = new LinkedHashMap<>();
 
         Map<String, OpenApiOperationSpec> activeTools = new LinkedHashMap<>();
         List<String> loggedReadOverrides = new ArrayList<>();
@@ -152,11 +166,25 @@ public class OpenApiCatalogLoader {
                 }
                 matchedAllowlistSelectors.add(matchedSelector);
 
-                String toolName = buildToolName(serviceId, operationId, methodLower, pathTemplate);
+                String matchedAliasSelector = matchSelector(aliasBySelector.keySet(), operationId, methodPathSelector);
+                String explicitAlias = matchedAliasSelector != null ? aliasBySelector.get(matchedAliasSelector) : null;
+                String toolName = resolveToolName(serviceId, operationId, methodLower, pathTemplate, explicitAlias);
                 if (!VALID_TOOL_NAME.matcher(toolName).matches()) {
                     throw new IllegalStateException(
                             "Compiled tool name '" + toolName + "' exceeds " + MAX_TOOL_NAME_LENGTH
-                                    + " chars or contains invalid characters");
+                                    + " chars or contains invalid characters; configure expose.tool-name-aliases");
+                }
+
+                // Pre-filter collision detection before skipping un-opted writes / banned deletes
+                String selectorLabel = !operationId.isEmpty()
+                        ? operationId + " (" + methodPathSelector + ")"
+                        : methodPathSelector;
+                String priorSelector = seenToolNameToSelector.putIfAbsent(toolName, selectorLabel);
+                if (priorSelector != null) {
+                    throw new IllegalStateException(
+                            "Colliding compiled tool name '" + toolName + "' in service '" + serviceId
+                                    + "' between '" + priorSelector + "' and '" + selectorLabel
+                                    + "'; configure expose.tool-name-aliases to disambiguate");
                 }
 
                 String matchedReadOverride = matchOverrideSelector(readOverrides, operationId, methodPathSelector, toolName);
@@ -175,10 +203,25 @@ public class OpenApiCatalogLoader {
                 }
 
                 if (actionType == ActionType.DESTRUCTIVE || actionType == ActionType.UNKNOWN) {
+                    if (matchedAliasSelector != null) {
+                        throw new IllegalStateException(
+                                "Alias selector '" + matchedAliasSelector + "' in service '" + serviceId
+                                        + "' targets banned or unsupported operation '" + toolName + "'");
+                    }
                     continue;
                 }
                 if (actionType == ActionType.WRITE && !inEnabledWrites) {
+                    if (matchedAliasSelector != null) {
+                        throw new IllegalStateException(
+                                "Alias selector '" + matchedAliasSelector + "' in service '" + serviceId
+                                        + "' targets un-opted WRITE operation '" + toolName
+                                        + "'; add '" + toolName + "' to expose.enabled-write-tools or remove the alias");
+                    }
                     continue;
+                }
+
+                if (matchedAliasSelector != null) {
+                    matchedAliases.add(matchedAliasSelector);
                 }
 
                 OpenApiOperationSpec spec = compileOperation(
@@ -195,6 +238,9 @@ public class OpenApiCatalogLoader {
         verifyNoDanglingSelectors(serviceId, "expose.operation-ids", allowlist, matchedAllowlistSelectors);
         verifyNoDanglingSelectors(serviceId, "expose.read-overrides", readOverrides, matchedReadOverrides);
         verifyNoDanglingSelectors(serviceId, "expose.enabled-write-tools", enabledWriteTools, matchedEnabledWrites);
+        verifyNoDanglingSelectors(serviceId, "expose.tool-name-aliases", aliasBySelector.keySet(), matchedAliases);
+        verifyNoDanglingSelectors(
+                serviceId, "expose.response-projections", expose.responseProjections().keySet(), activeTools.keySet());
 
         if (activeTools.isEmpty()) {
             throw new IllegalStateException(
@@ -327,12 +373,39 @@ public class OpenApiCatalogLoader {
             }
             boolean required = "path".equals(location)
                     || (param.has("required") && param.get("required").booleanValue());
+            String style;
+            boolean explode;
+            if ("query".equals(location)) {
+                String rawStyle = extractString(param, "style");
+                style = rawStyle.isEmpty() ? "form" : rawStyle;
+                if (!"form".equals(style)) {
+                    throw new IllegalStateException(
+                            "Unsupported query parameter style '" + style + "' for parameter '" + name
+                                    + "' in operation '" + toolName + "' (only 'form' is supported)");
+                }
+                if (param.has("explode") && !param.get("explode").isNull()) {
+                    if (!param.get("explode").isBoolean()) {
+                        throw new IllegalStateException(
+                                "Non-boolean 'explode' attribute for query parameter '" + name
+                                        + "' in operation '" + toolName + "'");
+                    }
+                    explode = param.get("explode").booleanValue();
+                } else {
+                    explode = true;
+                }
+            } else {
+                String rawStyle = extractString(param, "style");
+                style = rawStyle.isEmpty() ? "simple" : rawStyle;
+                explode = param.has("explode") && param.get("explode").isBoolean()
+                        && param.get("explode").booleanValue();
+            }
+
             Map<String, Object> schema = param.has("schema")
                     ? compactor.compact(param.get("schema"), rootDoc, toolName, location + "." + name)
                     : Map.of("type", "string");
 
             String dedupKey = location + ":" + ("header".equals(location) ? name.toLowerCase(Locale.ROOT) : name);
-            target.put(dedupKey, new OpenApiParameterSpec(name, location, required, schema));
+            target.put(dedupKey, new OpenApiParameterSpec(name, location, required, schema, style, explode));
         }
     }
 
@@ -358,20 +431,35 @@ public class OpenApiCatalogLoader {
                     "Operation '" + toolName + "' in service '" + serviceId + "' has requestBody without content");
         }
 
-        // Prefer application/json if present, then application/x-www-form-urlencoded
+        // Prefer application/json, then any application/*+json, then application/x-www-form-urlencoded
         String selectedMediaType = null;
         JsonNode mediaObject = null;
-        for (String preferred : List.of("application/json", "application/x-www-form-urlencoded")) {
+        for (Map.Entry<String, JsonNode> entry : contentNode.properties()) {
+            String normalized = normalizeMediaType(entry.getKey());
+            if ("application/json".equals(normalized)) {
+                selectedMediaType = "application/json";
+                mediaObject = entry.getValue();
+                break;
+            }
+        }
+        if (selectedMediaType == null) {
             for (Map.Entry<String, JsonNode> entry : contentNode.properties()) {
                 String normalized = normalizeMediaType(entry.getKey());
-                if (preferred.equals(normalized)) {
-                    selectedMediaType = preferred;
+                if (isStructuredJsonMediaType(normalized)) {
+                    selectedMediaType = normalized;
                     mediaObject = entry.getValue();
                     break;
                 }
             }
-            if (selectedMediaType != null) {
-                break;
+        }
+        if (selectedMediaType == null) {
+            for (Map.Entry<String, JsonNode> entry : contentNode.properties()) {
+                String normalized = normalizeMediaType(entry.getKey());
+                if ("application/x-www-form-urlencoded".equals(normalized)) {
+                    selectedMediaType = "application/x-www-form-urlencoded";
+                    mediaObject = entry.getValue();
+                    break;
+                }
             }
         }
 
@@ -379,7 +467,7 @@ public class OpenApiCatalogLoader {
             throw new IllegalStateException(
                     "Operation '" + toolName + "' in service '" + serviceId
                             + "' uses unsupported requestBody media types (only "
-                            + SUPPORTED_BODY_MEDIA_TYPES + " are supported)");
+                            + SUPPORTED_BODY_MEDIA_DESC + " are supported)");
         }
 
         Map<String, Object> schema = mediaObject.has("schema")
@@ -504,10 +592,14 @@ public class OpenApiCatalogLoader {
         return out.toByteArray();
     }
 
-    private JsonNode parseOpenApiDocument(String serviceId, byte[] specBytes) {
+    private JsonNode parseOpenApiDocument(String serviceId, String specPath, byte[] specBytes) {
         JsonNode root;
         try {
-            root = yamlMapper.readTree(specBytes);
+            if (isJsonSpec(specPath, specBytes)) {
+                root = jsonMapper.readTree(specBytes);
+            } else {
+                root = yamlMapper.readTree(specBytes);
+            }
         } catch (RuntimeException ex) {
             throw new IllegalStateException(
                     "Failed to parse OpenAPI 3.x YAML/JSON for service '" + serviceId + "'", ex);
@@ -525,6 +617,38 @@ public class OpenApiCatalogLoader {
         return root;
     }
 
+    static boolean isJsonSpec(String specPath, byte[] specBytes) {
+        if (specPath != null && specPath.trim().toLowerCase(Locale.ROOT).endsWith(".json")) {
+            return true;
+        }
+        if (specBytes == null || specBytes.length == 0) {
+            return false;
+        }
+        int i = 0;
+        if (specBytes.length >= 3
+                && (specBytes[0] & 0xFF) == 0xEF
+                && (specBytes[1] & 0xFF) == 0xBB
+                && (specBytes[2] & 0xFF) == 0xBF) {
+            i = 3;
+        }
+        while (i < specBytes.length) {
+            byte b = specBytes[i];
+            if (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+                i++;
+                continue;
+            }
+            return b == '{';
+        }
+        return false;
+    }
+
+    static boolean isStructuredJsonMediaType(String normalizedMediaType) {
+        return normalizedMediaType != null
+                && normalizedMediaType.startsWith("application/")
+                && normalizedMediaType.endsWith("+json")
+                && normalizedMediaType.length() > "application/+json".length();
+    }
+
     private static ActionType classifyAction(
             String serviceId,
             String httpMethod,
@@ -537,7 +661,7 @@ public class OpenApiCatalogLoader {
                 if (inReadOverrides || inEnabledWrites) {
                     throw new IllegalStateException(
                             "DELETE operation '" + toolName + "' in service '" + serviceId
-                                    + "' is hard-banned in v0.1 and cannot be listed in enabled-write-tools or read-overrides");
+                                    + "' is hard-banned and cannot be listed in enabled-write-tools or read-overrides");
                 }
                 yield ActionType.DESTRUCTIVE;
             }
@@ -617,9 +741,81 @@ public class OpenApiCatalogLoader {
         }
     }
 
+    private static Map<String, String> buildAliasMap(
+            String serviceId,
+            List<ApiLinkProperties.ToolNameAlias> aliases
+    ) {
+        Map<String, String> map = new LinkedHashMap<>();
+        Set<String> seenAliases = new LinkedHashSet<>();
+        for (ApiLinkProperties.ToolNameAlias entry : aliases) {
+            if (entry == null || entry.selector() == null || entry.selector().isBlank()
+                    || entry.alias() == null || entry.alias().isBlank()) {
+                throw new IllegalStateException(
+                        "Service '" + serviceId + "' has blank selector or alias in expose.tool-name-aliases");
+            }
+            String selector = entry.selector().trim();
+            String alias = entry.alias().trim();
+            if (!VALID_TOOL_SUFFIX.matcher(alias).matches() || alias.contains("__")) {
+                throw new IllegalStateException(
+                        "Invalid tool alias '" + alias + "' for selector '" + selector
+                                + "' in service '" + serviceId + "'");
+            }
+            if (map.putIfAbsent(selector, alias) != null) {
+                throw new IllegalStateException(
+                        "Duplicate selector '" + selector + "' in expose.tool-name-aliases for service '"
+                                + serviceId + "'");
+            }
+            if (!seenAliases.add(alias)) {
+                throw new IllegalStateException(
+                        "Duplicate alias '" + alias + "' in expose.tool-name-aliases for service '"
+                                + serviceId + "'");
+            }
+        }
+        return map;
+    }
+
+    private String resolveToolName(
+            String serviceId,
+            String operationId,
+            String methodLower,
+            String pathTemplate,
+            String explicitAlias
+    ) {
+        if (explicitAlias != null && !explicitAlias.isBlank()) {
+            return serviceId + "__" + explicitAlias.trim();
+        }
+        if (operationId != null && !operationId.isBlank()) {
+            String raw = operationId.trim();
+            String sanitized = sanitizeOperationId(raw);
+            if (sanitized.isEmpty()) {
+                throw new IllegalStateException(
+                        "OperationId '" + raw + "' in service '" + serviceId
+                                + "' sanitizes to an empty tool name; configure expose.tool-name-aliases");
+            }
+            String toolName = serviceId + "__" + sanitized;
+            if (!sanitized.equals(raw)) {
+                log.atInfo()
+                        .addKeyValue("service_id", serviceId)
+                        .addKeyValue("raw_operation_id", raw)
+                        .addKeyValue("sanitized_tool_name", toolName)
+                        .log("Sanitized OpenAPI operationId for MCP tool name");
+            }
+            return toolName;
+        }
+        return buildToolName(serviceId, operationId, methodLower, pathTemplate);
+    }
+
+    static String sanitizeOperationId(String rawOperationId) {
+        return rawOperationId.replaceAll("[^a-zA-Z0-9_-]+", "_")
+                .replaceAll("^_+|_+$", "");
+    }
+
     static String buildToolName(String serviceId, String operationId, String methodLower, String pathTemplate) {
         if (operationId != null && !operationId.isBlank()) {
-            return serviceId + "__" + operationId.trim();
+            String sanitized = sanitizeOperationId(operationId.trim());
+            if (!sanitized.isEmpty()) {
+                return serviceId + "__" + sanitized;
+            }
         }
         String sanitizedPath = pathTemplate.replaceAll("[^a-zA-Z0-9_-]", "_")
                 .replaceAll("_+", "_")

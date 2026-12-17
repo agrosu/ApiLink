@@ -69,6 +69,49 @@ class CompositeCredentialProviderTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void delegatesClientCredentialsServiceToCoordinatorEvenWhenOAuthVaultIsDisabled() {
+        ApiLinkProperties base = propertiesWithStaticAndOAuthServices();
+        ApiLinkProperties.ExposeConfig expose = new ApiLinkProperties.ExposeConfig(
+                List.of("listOrders"), List.of(), List.of());
+        ApiLinkProperties.ServiceConfig billing = new ApiLinkProperties.ServiceConfig(
+                "classpath:specs/local-mock-commerce-oas30.yaml", VALID_SHA256,
+                "https://api.billing.example.com", List.of("api.billing.example.com", "auth.billing.example.com"),
+                null, null,
+                new ApiLinkProperties.AuthConfig(
+                        "oauth2-client-credentials",
+                        null,
+                        "https://auth.billing.example.com/oauth/token",
+                        "billing-id", "billing-secret", "client_secret_basic",
+                        List.of("invoices.read"), " ", null, 60,
+                        Map.of(), Map.of(), null, null, null),
+                expose);
+        ApiLinkProperties props = new ApiLinkProperties(
+                base.schemaVersion(), base.security(),
+                new ApiLinkProperties.OAuthProperties(false, "", 300, 30, "v1", Map.of()),
+                base.defaults(),
+                Map.of("billing", billing)
+        );
+
+        @SuppressWarnings("unchecked")
+        ObjectProvider<OAuth2TokenCoordinator> absentVaultCoordinator = mock(ObjectProvider.class);
+        when(absentVaultCoordinator.getIfAvailable()).thenReturn(null);
+        OAuth2ClientCredentialsCoordinator m2mCoordinator = mock(OAuth2ClientCredentialsCoordinator.class);
+        OwnerServiceKey billingKey = OwnerServiceKey.forDefaultOwner("billing");
+        CredentialProvider.ResolvedCredential tok1 = new CredentialProvider.ResolvedCredential(
+                "Authorization", "Bearer m2m-1", OptionalLong.of(1L));
+        CredentialProvider.ResolvedCredential tok2 = new CredentialProvider.ResolvedCredential(
+                "Authorization", "Bearer m2m-2", OptionalLong.of(2L));
+        when(m2mCoordinator.resolve(billingKey)).thenReturn(tok1);
+        when(m2mCoordinator.forceRefreshIfVersionMatches(billingKey, 1L)).thenReturn(tok2);
+
+        CompositeCredentialProvider provider = new CompositeCredentialProvider(
+                props, absentVaultCoordinator, m2mCoordinator);
+
+        assertThat(provider.resolve(billingKey)).isEqualTo(tok1);
+        assertThat(provider.forceRefreshIfVersionMatches(billingKey, 1L)).isEqualTo(tok2);
+    }
+
     private static ApiLinkProperties propertiesWithStaticAndOAuthServices() {
         ApiLinkProperties.ExposeConfig expose = new ApiLinkProperties.ExposeConfig(
                 List.of("listOrders"), List.of(), List.of());

@@ -13,7 +13,9 @@ public record OpenApiParameterSpec(
         String name,
         String location,
         boolean required,
-        Map<String, Object> schema
+        Map<String, Object> schema,
+        String style,
+        boolean explode
 ) {
 
     public OpenApiParameterSpec {
@@ -27,5 +29,24 @@ public record OpenApiParameterSpec(
         schema = schema == null
                 ? Map.of("type", "string")
                 : Collections.unmodifiableMap(new LinkedHashMap<>(schema));
+        style = (style == null || style.isBlank())
+                ? ("query".equals(location) ? "form" : "simple")
+                : style.trim();
+    }
+
+    public OpenApiParameterSpec(
+            String name,
+            String location,
+            boolean required,
+            Map<String, Object> schema
+    ) {
+        this(
+                name,
+                location,
+                required,
+                schema,
+                "query".equalsIgnoreCase(location) ? "form" : "simple",
+                "query".equalsIgnoreCase(location)
+        );
     }
 }

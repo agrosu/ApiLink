@@ -12,6 +12,8 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import org.arrowcast.apilink.gateway.ResponseProjector;
+import org.arrowcast.apilink.http.OutboundHeaderPolicy;
 import org.arrowcast.apilink.http.SsrfIpValidator;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.core.env.Environment;
@@ -33,12 +35,17 @@ public class ApiLinkConfigValidator implements InitializingBean {
 
     private static final Pattern SERVICE_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]{1,32}$");
     private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
-    private static final Pattern HEADER_NAME_PATTERN = Pattern.compile("^[!#$%&'*+\\-.^_`|~0-9a-zA-Z]+$");
+    private static final Pattern TOOL_ALIAS_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]+$");
+    public static final int MAX_TOOL_NAME_LENGTH = 64;
 
     private static final Set<String> VALID_CLIENT_AUTH_METHODS = Set.of(
             "client_secret_basic",
             "client_secret_post",
             "none"
+    );
+    private static final Set<String> VALID_CLIENT_CREDENTIALS_AUTH_METHODS = Set.of(
+            "client_secret_basic",
+            "client_secret_post"
     );
     private static final Set<String> VALID_BUILT_IN_PII_PATTERNS = Set.of(
             "email",
@@ -81,7 +88,7 @@ public class ApiLinkConfigValidator implements InitializingBean {
             validateOAuthSettings(properties.oauth(), localProfile, violations);
         }
 
-        validateServices(properties.services(), oauthEnabled, localProfile, violations);
+        validateServices(properties.services(), properties.defaults(), oauthEnabled, localProfile, violations);
 
         if (!violations.isEmpty()) {
             throw new IllegalStateException(
@@ -117,6 +124,65 @@ public class ApiLinkConfigValidator implements InitializingBean {
 
         if (security.mcpMaxRequestBytes() == null || security.mcpMaxRequestBytes() <= 0) {
             violations.add("apilink.security.mcp-max-request-bytes must be > 0");
+        }
+
+        validateAllowedMcpOrigins(security.allowedMcpOrigins(), localProfile, violations);
+    }
+
+    private void validateAllowedMcpOrigins(
+            List<String> origins,
+            boolean localProfile,
+            List<String> violations
+    ) {
+        if (origins == null || origins.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < origins.size(); i++) {
+            String prop = "apilink.security.allowed-mcp-origins[" + i + "]";
+            String raw = origins.get(i);
+            if (raw == null || raw.isBlank()) {
+                violations.add(prop + " must not be blank");
+                continue;
+            }
+            if (containsWhitespaceOrControl(raw)) {
+                violations.add(prop + " must not contain whitespace or control characters");
+                continue;
+            }
+            String trimmed = raw.trim();
+            if ("*".equals(trimmed) || "null".equalsIgnoreCase(trimmed)) {
+                violations.add(prop + " must be an exact scheme://host[:port] origin (wildcards and 'null' are forbidden)");
+                continue;
+            }
+            if (trimmed.endsWith("/")) {
+                violations.add(prop + " must not have a trailing slash or path");
+                continue;
+            }
+            URI uri;
+            try {
+                uri = new URI(trimmed);
+            } catch (URISyntaxException ex) {
+                violations.add(prop + " is not a valid origin URI");
+                continue;
+            }
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            boolean schemeAllowed = "https".equals(scheme) || (localProfile && "http".equals(scheme));
+            if (!schemeAllowed) {
+                violations.add(prop + " must use https scheme" + (localProfile ? " (or http under local profile)" : ""));
+            }
+            String host = uri.getHost();
+            if (host == null || host.isBlank()) {
+                violations.add(prop + " must include a valid host");
+                continue;
+            }
+            if (uri.getUserInfo() != null) {
+                violations.add(prop + " must not embed userinfo");
+            }
+            if (uri.getRawPath() != null && !uri.getRawPath().isEmpty()) {
+                violations.add(prop + " must not contain a path");
+            }
+            if (uri.getRawQuery() != null || uri.getRawFragment() != null) {
+                violations.add(prop + " must not contain query parameters or fragments");
+            }
         }
     }
 
@@ -288,6 +354,7 @@ public class ApiLinkConfigValidator implements InitializingBean {
 
     private void validateServices(
             Map<String, ApiLinkProperties.ServiceConfig> services,
+            ApiLinkProperties.DefaultsProperties defaults,
             boolean oauthEnabled,
             boolean localProfile,
             List<String> violations
@@ -317,7 +384,9 @@ public class ApiLinkConfigValidator implements InitializingBean {
             }
 
             validateAuth(prefix, service.auth(), oauthEnabled, localProfile, normalizedAllowedHosts, violations);
-            validateExpose(prefix, service.expose(), violations);
+            validateDefaultHeaders(prefix, service.defaultHeaders(), service.auth(), violations);
+            validateServiceOverrides(prefix, service, defaults, violations);
+            validateExpose(prefix, serviceId, service.expose(), violations);
         }
     }
 
@@ -382,7 +451,7 @@ public class ApiLinkConfigValidator implements InitializingBean {
             List<String> violations
     ) {
         if (auth == null || auth.type() == null || auth.type().isBlank()) {
-            violations.add(prefix + ".auth.type must be 'oauth2-authorization-code' or 'static-header'");
+            violations.add(prefix + ".auth.type must be 'oauth2-authorization-code', 'oauth2-client-credentials', or 'static-header'");
             return;
         }
 
@@ -407,9 +476,32 @@ public class ApiLinkConfigValidator implements InitializingBean {
             if (isNonBlank(auth.headerName()) || isNonBlank(auth.value())) {
                 violations.add(prefix + ".auth must not mix static-header fields with oauth2-authorization-code");
             }
+        } else if (auth.isOAuth2ClientCredentials()) {
+            validateAbsoluteUrl(prefix + ".auth.token-url", auth.tokenUrl(), localProfile, allowedHosts, false, violations);
+            if (auth.clientId() == null || auth.clientId().isBlank()) {
+                violations.add(prefix + ".auth.client-id must not be blank");
+            }
+            String method = auth.effectiveClientAuthMethod();
+            if (!VALID_CLIENT_CREDENTIALS_AUTH_METHODS.contains(method)) {
+                violations.add(prefix + ".auth.client-auth-method must be one of "
+                        + VALID_CLIENT_CREDENTIALS_AUTH_METHODS + " for oauth2-client-credentials");
+            } else if (auth.clientSecret() == null || auth.clientSecret().isBlank()) {
+                violations.add(prefix + ".auth.client-secret must not be blank for oauth2-client-credentials");
+            }
+            if (auth.effectiveRefreshSkewSeconds() < 0) {
+                violations.add(prefix + ".auth.refresh-skew-seconds must be >= 0");
+            }
+            if (isNonBlank(auth.authorizeUrl())
+                    || auth.pkceEnabled() != null
+                    || !auth.extraAuthorizeParams().isEmpty()
+                    || isNonBlank(auth.headerName())
+                    || isNonBlank(auth.headerPrefix())
+                    || isNonBlank(auth.value())) {
+                violations.add(prefix
+                        + ".auth must not mix authorization-code or static-header fields with oauth2-client-credentials");
+            }
         } else if (auth.isStaticHeader()) {
-            if (auth.headerName() == null || auth.headerName().isBlank()
-                    || !HEADER_NAME_PATTERN.matcher(auth.headerName()).matches()) {
+            if (!OutboundHeaderPolicy.isValidHeaderName(auth.headerName())) {
                 violations.add(prefix + ".auth.header-name must be a valid non-blank HTTP header name");
             }
             if (auth.value() == null || auth.value().isBlank() || containsCrLf(auth.value())) {
@@ -422,12 +514,114 @@ public class ApiLinkConfigValidator implements InitializingBean {
                 violations.add(prefix + ".auth must not mix OAuth URLs with static-header");
             }
         } else {
-            violations.add(prefix + ".auth.type '" + auth.type() + "' is unsupported (expected 'oauth2-authorization-code' or 'static-header')");
+            violations.add(prefix + ".auth.type '" + auth.type()
+                    + "' is unsupported (expected 'oauth2-authorization-code', 'oauth2-client-credentials', or 'static-header')");
+        }
+    }
+
+    private void validateDefaultHeaders(
+            String prefix,
+            Map<String, String> defaultHeaders,
+            ApiLinkProperties.AuthConfig auth,
+            List<String> violations
+    ) {
+        if (defaultHeaders == null || defaultHeaders.isEmpty()) {
+            return;
+        }
+        String staticAuthHeaderLower = (auth != null && auth.isStaticHeader() && auth.headerName() != null)
+                ? auth.headerName().toLowerCase(Locale.ROOT)
+                : "";
+        Set<String> seenLowerNames = new HashSet<>();
+        for (Map.Entry<String, String> entry : defaultHeaders.entrySet()) {
+            String name = entry.getKey();
+            String value = entry.getValue();
+            if (!OutboundHeaderPolicy.isValidHeaderName(name)) {
+                violations.add(prefix + ".default-headers contains invalid HTTP header name: " + name);
+                continue;
+            }
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (!seenLowerNames.add(lower)) {
+                violations.add(prefix + ".default-headers contains case-insensitive duplicate header: " + name);
+            }
+            if (OutboundHeaderPolicy.isForbiddenHeaderName(name) || lower.equals(staticAuthHeaderLower)) {
+                violations.add(prefix + ".default-headers." + name + " is a forbidden or auth-colliding header");
+            }
+            if (value == null || OutboundHeaderPolicy.containsIllegalHeaderValueChar(value)) {
+                violations.add(prefix + ".default-headers." + name + " must not be null or contain illegal control characters");
+            }
+        }
+    }
+
+    private void validateServiceOverrides(
+            String prefix,
+            ApiLinkProperties.ServiceConfig service,
+            ApiLinkProperties.DefaultsProperties defaults,
+            List<String> violations
+    ) {
+        if (service.maxResponseReturnBytes() != null) {
+            int returnBytes = service.maxResponseReturnBytes();
+            if (returnBytes < MIN_RESPONSE_RETURN_BYTES || returnBytes > MAX_RESPONSE_RETURN_BYTES) {
+                violations.add(prefix + ".max-response-return-bytes must be within ["
+                        + MIN_RESPONSE_RETURN_BYTES + ", " + MAX_RESPONSE_RETURN_BYTES + "]");
+            }
+            if (defaults.maxResponseReadBytes() > 0 && returnBytes > defaults.maxResponseReadBytes()) {
+                violations.add(prefix + ".max-response-return-bytes must be <= apilink.defaults.max-response-read-bytes");
+            }
+        }
+
+        ApiLinkProperties.ServiceRateLimitOverride rl = service.rateLimit();
+        if (rl != null) {
+            if (rl.perInstanceReadPerMinute() != null && rl.perInstanceReadPerMinute() <= 0) {
+                violations.add(prefix + ".rate-limit.per-instance-read-per-minute must be > 0");
+            }
+            if (rl.perInstanceWritePerMinute() != null && rl.perInstanceWritePerMinute() <= 0) {
+                violations.add(prefix + ".rate-limit.per-instance-write-per-minute must be > 0");
+            }
+            if (rl.perInstanceWritePerHour() != null && rl.perInstanceWritePerHour() <= 0) {
+                violations.add(prefix + ".rate-limit.per-instance-write-per-hour must be > 0");
+            }
+            ApiLinkProperties.RateLimitProperties effective = service.effectiveRateLimit(defaults);
+            if (effective.perInstanceWritePerMinute() > 0
+                    && effective.perInstanceWritePerHour() > 0
+                    && effective.perInstanceWritePerHour() < effective.perInstanceWritePerMinute()) {
+                violations.add(prefix + ".rate-limit effective per-instance-write-per-hour ("
+                        + effective.perInstanceWritePerHour() + ") must be >= effective per-instance-write-per-minute ("
+                        + effective.perInstanceWritePerMinute() + ")");
+            }
+        }
+
+        ApiLinkProperties.ServicePiiRedactionOverride pii = service.piiRedaction();
+        if (pii != null) {
+            for (int i = 0; i < pii.extraFieldNames().size(); i++) {
+                String fieldName = pii.extraFieldNames().get(i);
+                if (fieldName == null || fieldName.isBlank()) {
+                    violations.add(prefix + ".pii-redaction.extra-field-names[" + i + "] must not be blank");
+                }
+            }
+            for (Map.Entry<String, String> entry : pii.extraCustomRe2jPatterns().entrySet()) {
+                String name = entry.getKey();
+                String regex = entry.getValue();
+                if (name == null || name.isBlank()) {
+                    violations.add(prefix + ".pii-redaction.extra-custom-re2j-patterns contains a blank pattern name");
+                    continue;
+                }
+                if (regex == null || regex.isBlank()) {
+                    violations.add(prefix + ".pii-redaction.extra-custom-re2j-patterns." + name + " must not be blank");
+                    continue;
+                }
+                try {
+                    com.google.re2j.Pattern.compile(regex);
+                } catch (RuntimeException ex) {
+                    violations.add(prefix + ".pii-redaction.extra-custom-re2j-patterns." + name
+                            + " is not a valid RE2J pattern: " + ex.getMessage());
+                }
+            }
         }
     }
 
     private void validateExpose(
             String prefix,
+            String serviceId,
             ApiLinkProperties.ExposeConfig expose,
             List<String> violations
     ) {
@@ -439,6 +633,75 @@ public class ApiLinkConfigValidator implements InitializingBean {
             String op = expose.operationIds().get(i);
             if (op == null || op.isBlank()) {
                 violations.add(prefix + ".expose.operation-ids[" + i + "] must not be blank");
+            }
+        }
+
+        Set<String> seenSelectors = new HashSet<>();
+        Set<String> seenAliases = new HashSet<>();
+        for (int i = 0; i < expose.toolNameAliases().size(); i++) {
+            ApiLinkProperties.ToolNameAlias entry = expose.toolNameAliases().get(i);
+            String aliasPrefix = prefix + ".expose.tool-name-aliases[" + i + "]";
+            if (entry == null) {
+                violations.add(aliasPrefix + " must not be null");
+                continue;
+            }
+            String selector = entry.selector();
+            String alias = entry.alias();
+            if (selector == null || selector.isBlank()) {
+                violations.add(aliasPrefix + ".selector must not be blank");
+            } else if (!seenSelectors.add(selector.trim())) {
+                violations.add(aliasPrefix + ".selector '" + selector.trim() + "' is duplicated");
+            }
+            if (alias == null || alias.isBlank()) {
+                violations.add(aliasPrefix + ".alias must not be blank");
+            } else {
+                String trimmedAlias = alias.trim();
+                if (!TOOL_ALIAS_PATTERN.matcher(trimmedAlias).matches() || trimmedAlias.contains("__")) {
+                    violations.add(aliasPrefix + ".alias '" + trimmedAlias
+                            + "' must match [a-zA-Z0-9_-]+ and must not contain '__'");
+                } else if (serviceId != null && (serviceId.length() + 2 + trimmedAlias.length()) > MAX_TOOL_NAME_LENGTH) {
+                    violations.add(aliasPrefix + ".alias '" + trimmedAlias + "' produces tool name '"
+                            + serviceId + "__" + trimmedAlias + "' exceeding " + MAX_TOOL_NAME_LENGTH + " chars");
+                }
+                if (!seenAliases.add(trimmedAlias)) {
+                    violations.add(aliasPrefix + ".alias '" + trimmedAlias + "' is duplicated");
+                }
+            }
+        }
+
+        for (Map.Entry<String, ApiLinkProperties.ResponseProjectionConfig> entry : expose.responseProjections().entrySet()) {
+            String toolName = entry.getKey();
+            ApiLinkProperties.ResponseProjectionConfig proj = entry.getValue();
+            String projPrefix = prefix + ".expose.response-projections." + toolName;
+            if (toolName == null || toolName.isBlank()) {
+                violations.add(prefix + ".expose.response-projections contains a blank tool name key");
+                continue;
+            }
+            if (proj == null) {
+                violations.add(projPrefix + " must not be null");
+                continue;
+            }
+            boolean hasInclude = !proj.includeFields().isEmpty();
+            boolean hasExclude = !proj.excludeFields().isEmpty();
+            if (hasInclude && hasExclude) {
+                violations.add(projPrefix + " must not specify both include-fields and exclude-fields");
+                continue;
+            }
+            if (!hasInclude && !hasExclude) {
+                violations.add(projPrefix + " must specify either non-empty include-fields or exclude-fields");
+                continue;
+            }
+            String listName = hasInclude ? "include-fields" : "exclude-fields";
+            List<String> paths = hasInclude ? proj.includeFields() : proj.excludeFields();
+            if (paths.size() > ResponseProjector.MAX_PATHS_PER_TOOL) {
+                violations.add(projPrefix + "." + listName + " exceeds maximum of "
+                        + ResponseProjector.MAX_PATHS_PER_TOOL + " paths");
+            }
+            for (int i = 0; i < paths.size(); i++) {
+                String pathError = ResponseProjector.validatePathError(paths.get(i));
+                if (pathError != null) {
+                    violations.add(projPrefix + "." + listName + "[" + i + "] " + pathError);
+                }
             }
         }
     }

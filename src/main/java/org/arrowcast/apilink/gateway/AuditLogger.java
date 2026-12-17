@@ -30,6 +30,7 @@ public class AuditLogger {
     public static final String EVENT_OAUTH_REFRESH_FAILED = "OAUTH_REFRESH_FAILED";
     public static final String EVENT_OAUTH_REAUTH_REQUIRED = "OAUTH_REAUTH_REQUIRED";
     public static final String EVENT_OAUTH_KEYS_ROTATED = "OAUTH_KEYS_ROTATED";
+    public static final String EVENT_OAUTH_UNLINKED = "OAUTH_UNLINKED";
     public static final String EVENT_AUTH_REJECTED = "AUTH_REJECTED";
 
     public static final String METRIC_TOOL_CALLS = "apilink.tool.calls";
@@ -47,6 +48,9 @@ public class AuditLogger {
             "ADMIN_ACCESS_DENIED",
             "ROUTE_DENIED",
             "DISALLOWED_MCP_ORIGIN",
+            "DISALLOWED_CORS_METHOD",
+            "DISALLOWED_CORS_HEADER",
+            "CORS_PREFLIGHT_RATE_LIMITED",
             "MCP_PAYLOAD_TOO_LARGE"
     );
 
@@ -95,6 +99,31 @@ public class AuditLogger {
             boolean responseTruncated,
             int responseBytes
     ) {
+        logToolResult(
+                context, serviceId, toolName, pathTemplate, actionType, httpMethod, decision,
+                upstreamRequestId, upstreamStatus, latencyMsTotal, latencyMsUpstream,
+                redactedFieldCount, responseTruncated, responseBytes, false, null
+        );
+    }
+
+    public void logToolResult(
+            ExecutionContext context,
+            String serviceId,
+            String toolName,
+            String pathTemplate,
+            ActionType actionType,
+            String httpMethod,
+            String decision,
+            String upstreamRequestId,
+            int upstreamStatus,
+            long latencyMsTotal,
+            long latencyMsUpstream,
+            int redactedFieldCount,
+            boolean responseTruncated,
+            int responseBytes,
+            boolean responseProjected,
+            Long retryAfterSeconds
+    ) {
         String safeTool = sanitize(toolName);
         String safeMethod = sanitizeOrUnknown(httpMethod);
         String safeOutcome = sanitizeOrUnknown(decision);
@@ -112,9 +141,13 @@ public class AuditLogger {
                 .addKeyValue("latency_ms_total", Math.max(0L, latencyMsTotal))
                 .addKeyValue("latency_ms_upstream", Math.max(0L, latencyMsUpstream))
                 .addKeyValue("redacted_field_count", Math.max(0, redactedFieldCount))
+                .addKeyValue("response_projected", responseProjected)
                 .addKeyValue("response_truncated", responseTruncated)
-                .addKeyValue("response_bytes", Math.max(0, responseBytes))
-                .log("Tool execution completed");
+                .addKeyValue("response_bytes", Math.max(0, responseBytes));
+        if (retryAfterSeconds != null) {
+            event.addKeyValue("retry_after_seconds", Math.max(0L, retryAfterSeconds));
+        }
+        event.log("Tool execution completed");
 
         String metricTool = safeTool.isEmpty() ? UNKNOWN_TAG : safeTool;
         Counter.builder(METRIC_TOOL_CALLS)
@@ -270,6 +303,24 @@ public class AuditLogger {
                 .addKeyValue("correlation_id", sanitize(correlationId))
                 .addKeyValue("decision", failedCount > 0 ? "PARTIAL" : "COMPLETED")
                 .log("OAuth token vault key rotation completed");
+    }
+
+    public void logOAuthUnlinked(
+            String ownerId,
+            String serviceId,
+            int tokensDeleted,
+            int pendingFlowsDeleted,
+            String correlationId
+    ) {
+        log.atInfo()
+                .addKeyValue("event_type", EVENT_OAUTH_UNLINKED)
+                .addKeyValue("owner_id", sanitize(ownerId))
+                .addKeyValue("service_id", sanitize(serviceId))
+                .addKeyValue("tokens_deleted", Math.max(0, tokensDeleted))
+                .addKeyValue("pending_flows_deleted", Math.max(0, pendingFlowsDeleted))
+                .addKeyValue("correlation_id", sanitize(correlationId))
+                .addKeyValue("decision", (tokensDeleted > 0 || pendingFlowsDeleted > 0) ? "UNLINKED" : "NOOP")
+                .log("OAuth service unlinked");
     }
 
     public void logAuthRejected(String path, int httpStatus, String reason, String correlationId) {

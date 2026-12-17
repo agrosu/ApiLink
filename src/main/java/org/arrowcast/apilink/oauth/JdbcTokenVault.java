@@ -64,6 +64,46 @@ public class JdbcTokenVault {
                 .optional();
     }
 
+    public List<OAuthTokenStatusRecord> findAllTokenStatusesByOwner(String ownerId) {
+        Objects.requireNonNull(ownerId, "ownerId must not be null");
+        return jdbcClient.sql("""
+                SELECT owner_id, service_id, status, key_id,
+                       (refresh_token_iv IS NOT NULL AND octet_length(refresh_token_iv) > 0
+                        AND refresh_token_ct IS NOT NULL AND octet_length(refresh_token_ct) > 0) AS has_refresh_token,
+                       token_type, scopes,
+                       access_token_expires_at, refresh_token_expires_at,
+                       last_error_code, version, updated_at
+                FROM oauth_tokens
+                WHERE owner_id = :ownerId
+                ORDER BY service_id
+                """)
+                .param("ownerId", ownerId)
+                .query(JdbcTokenVault::mapTokenStatusRecord)
+                .list();
+    }
+
+    public DeleteResult deleteTokenAndPendingFlows(OwnerServiceKey key) {
+        Objects.requireNonNull(key, "key must not be null");
+        DeleteResult result = transactionTemplate.execute(status -> {
+            int tokensDeleted = jdbcClient.sql("""
+                    DELETE FROM oauth_tokens
+                    WHERE owner_id = :ownerId AND service_id = :serviceId
+                    """)
+                    .param("ownerId", key.ownerId())
+                    .param("serviceId", key.serviceId())
+                    .update();
+            int pendingFlowsDeleted = jdbcClient.sql("""
+                    DELETE FROM oauth_pending_flows
+                    WHERE owner_id = :ownerId AND service_id = :serviceId
+                    """)
+                    .param("ownerId", key.ownerId())
+                    .param("serviceId", key.serviceId())
+                    .update();
+            return new DeleteResult(tokensDeleted, pendingFlowsDeleted);
+        });
+        return result == null ? new DeleteResult(0, 0) : result;
+    }
+
     public boolean saveRefreshedToken(OAuthTokenRecord updated, long expectedVersion) {
         Objects.requireNonNull(updated, "updated must not be null");
         return Boolean.TRUE.equals(transactionTemplate.execute(status -> {
@@ -425,6 +465,23 @@ public class JdbcTokenVault {
         );
     }
 
+    private static OAuthTokenStatusRecord mapTokenStatusRecord(ResultSet rs, int rowNum) throws SQLException {
+        return new OAuthTokenStatusRecord(
+                rs.getString("owner_id"),
+                rs.getString("service_id"),
+                OAuthTokenRecord.Status.valueOf(rs.getString("status")),
+                rs.getString("key_id"),
+                rs.getBoolean("has_refresh_token"),
+                rs.getString("token_type"),
+                rs.getString("scopes"),
+                toInstant(rs.getObject("access_token_expires_at", OffsetDateTime.class)),
+                toInstant(rs.getObject("refresh_token_expires_at", OffsetDateTime.class)),
+                rs.getString("last_error_code"),
+                rs.getLong("version"),
+                toInstant(rs.getObject("updated_at", OffsetDateTime.class))
+        );
+    }
+
     private static PendingFlowRecord mapPendingFlowRecord(ResultSet rs, int rowNum) throws SQLException {
         String stateHash = rs.getString("state_hash");
         String browserBindingHash = rs.getString("browser_binding_hash");
@@ -449,5 +506,8 @@ public class JdbcTokenVault {
 
     private static Instant toInstant(OffsetDateTime odt) {
         return odt == null ? null : odt.toInstant();
+    }
+
+    public record DeleteResult(int tokensDeleted, int pendingFlowsDeleted) {
     }
 }

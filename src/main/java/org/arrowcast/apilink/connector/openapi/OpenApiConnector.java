@@ -4,6 +4,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -17,6 +18,7 @@ import java.util.regex.Pattern;
 
 import org.arrowcast.apilink.config.ApiLinkProperties;
 import org.arrowcast.apilink.http.BoundedStreamReader;
+import org.arrowcast.apilink.http.OutboundHeaderPolicy;
 import org.arrowcast.apilink.http.SharedHttpClientConfig;
 import org.arrowcast.apilink.oauth.OAuth2TokenClient;
 import org.arrowcast.apilink.spi.ApiLinkException;
@@ -44,24 +46,11 @@ import tools.jackson.databind.ObjectMapper;
 @Component
 public class OpenApiConnector {
 
-    private static final Pattern PATH_PLACEHOLDER = Pattern.compile("\\{([^}]+)}");
-    private static final Pattern HEADER_NAME_PATTERN = Pattern.compile("^[!#$%&'*+\\-.^_`|~0-9a-zA-Z]+$");
+    public static final int MAX_TARGET_URI_BYTES = 8_192;
+    public static final String DEFAULT_ACCEPT_HEADER = MediaType.APPLICATION_JSON_VALUE;
+    public static final String DEFAULT_USER_AGENT = "ApiLink/0.2";
 
-    private static final Set<String> FORBIDDEN_HEADERS = Set.of(
-            "authorization",
-            "host",
-            "cookie",
-            "forwarded",
-            "transfer-encoding",
-            "content-length",
-            "connection",
-            "te",
-            "proxy-authorization",
-            "proxy-connection",
-            "keep-alive",
-            "upgrade",
-            "trailer"
-    );
+    private static final Pattern PATH_PLACEHOLDER = Pattern.compile("\\{([^}]+)}");
 
     private final ApiLinkProperties properties;
     private final Map<String, OpenApiOperationSpec> operationsByToolName;
@@ -118,6 +107,16 @@ public class OpenApiConnector {
         return Optional.ofNullable(operationsByToolName.get(toolName));
     }
 
+    public List<OpenApiOperationSpec> listOperationsForService(String serviceId) {
+        if (serviceId == null || serviceId.isBlank()) {
+            return List.of();
+        }
+        return operationsByToolName.values().stream()
+                .filter(op -> serviceId.equals(op.serviceId()))
+                .sorted(Comparator.comparing(OpenApiOperationSpec::toolName))
+                .toList();
+    }
+
     public Set<String> activeToolNames() {
         return operationsByToolName.keySet();
     }
@@ -142,7 +141,7 @@ public class OpenApiConnector {
         Map<String, Object> queryParams = extractSectionMap(args, "query");
         Map<String, Object> headerParams = extractSectionMap(args, "headers");
 
-        buildTargetUri(serviceConfig.baseUrl(), spec.pathTemplate(), pathParams, queryParams);
+        buildTargetUri(serviceConfig.baseUrl(), spec, pathParams, queryParams);
         validateAndExtractHeaders(headerParams, serviceConfig, null);
         Object bodyArg = args.get("body");
         if ("application/x-www-form-urlencoded".equals(spec.requestBodyContentType()) && bodyArg != null) {
@@ -169,24 +168,26 @@ public class OpenApiConnector {
         Map<String, Object> headerParams = extractSectionMap(args, "headers");
         Object bodyArg = args.get("body");
 
-        URI targetUri = buildTargetUri(serviceConfig.baseUrl(), spec.pathTemplate(), pathParams, queryParams);
+        URI targetUri = buildTargetUri(serviceConfig.baseUrl(), spec, pathParams, queryParams);
         Map<String, String> validatedHeaders = validateAndExtractHeaders(headerParams, serviceConfig, credential);
 
         RestClient client = serviceRestClients.openApiClient(spec.serviceId());
         RestClient.RequestBodySpec requestSpec = client
                 .method(HttpMethod.valueOf(spec.httpMethod()))
-                .uri(targetUri)
-                .header(credential.headerName(), credential.headerValue());
+                .uri(targetUri);
 
         for (Map.Entry<String, String> header : validatedHeaders.entrySet()) {
             requestSpec = requestSpec.header(header.getKey(), header.getValue());
         }
+        // Apply resolved credential last so it is never overridable
+        requestSpec = requestSpec.header(credential.headerName(), credential.headerValue());
 
         if (spec.requestBodyContentType() != null && bodyArg != null) {
-            if ("application/json".equals(spec.requestBodyContentType())) {
+            if ("application/json".equals(spec.requestBodyContentType())
+                    || OpenApiCatalogLoader.isStructuredJsonMediaType(spec.requestBodyContentType())) {
                 byte[] jsonBytes = objectMapper.writeValueAsBytes(bodyArg);
                 requestSpec = requestSpec
-                        .contentType(MediaType.APPLICATION_JSON)
+                        .contentType(MediaType.parseMediaType(spec.requestBodyContentType()))
                         .body(jsonBytes);
             } else if ("application/x-www-form-urlencoded".equals(spec.requestBodyContentType())) {
                 MultiValueMap<String, String> formBody = toFormBody(bodyArg);
@@ -206,12 +207,10 @@ public class OpenApiConnector {
             String contentType = responseHeaders.getFirst(HttpHeaders.CONTENT_TYPE);
             String upstreamRequestId = firstNonBlank(
                     responseHeaders.getFirst("X-Request-Id"),
-                    responseHeaders.getFirst("X-Correlation-Id")
+                    responseHeaders.getFirst("X-Correlation-Id"),
+                    responseHeaders.getFirst("X-Transaction-Id")
             );
-            String retryAfterHeader = responseHeaders.getFirst(HttpHeaders.RETRY_AFTER);
-            OptionalLong retryAfterSeconds = (retryAfterHeader != null && !retryAfterHeader.isBlank())
-                    ? OptionalLong.of(OAuth2TokenClient.parseRetryAfterSeconds(retryAfterHeader, clock))
-                    : OptionalLong.empty();
+            OptionalLong retryAfterSeconds = resolveUpstreamRetryAfter(responseHeaders, clock);
 
             byte[] rawBody = ("HEAD".equals(spec.httpMethod()) || status == 204 || status == 304)
                     ? new byte[0]
@@ -220,12 +219,26 @@ public class OpenApiConnector {
         });
     }
 
+    private static OptionalLong resolveUpstreamRetryAfter(HttpHeaders responseHeaders, Clock clock) {
+        OptionalLong fromRetryAfter = OAuth2TokenClient.tryParseRetryAfterSeconds(
+                responseHeaders.getFirst(HttpHeaders.RETRY_AFTER), clock);
+        if (fromRetryAfter.isPresent()) {
+            return fromRetryAfter;
+        }
+        String resetHeader = firstNonBlank(
+                responseHeaders.getFirst("X-Rate-Limit-Reset"),
+                responseHeaders.getFirst("X-RateLimit-Reset")
+        );
+        return OAuth2TokenClient.tryParseEpochResetSeconds(resetHeader, clock);
+    }
+
     private static URI buildTargetUri(
             String baseUrl,
-            String pathTemplate,
+            OpenApiOperationSpec spec,
             Map<String, Object> pathParams,
             Map<String, Object> queryParams
     ) {
+        String pathTemplate = spec.pathTemplate();
         if (baseUrl == null || baseUrl.isBlank()) {
             throw ApiLinkException.invalidArguments("Service base-url must not be blank");
         }
@@ -266,6 +279,12 @@ public class OpenApiConnector {
 
         StringBuilder fullUrl = new StringBuilder(normalizedBase).append(resolvedPath);
         if (!queryParams.isEmpty()) {
+            Map<String, OpenApiParameterSpec> querySpecs = new LinkedHashMap<>();
+            for (OpenApiParameterSpec param : spec.parameters()) {
+                if ("query".equals(param.location())) {
+                    querySpecs.put(param.name(), param);
+                }
+            }
             List<String> encodedPairs = new ArrayList<>();
             for (Map.Entry<String, Object> entry : queryParams.entrySet()) {
                 String key = entry.getKey();
@@ -274,13 +293,30 @@ public class OpenApiConnector {
                     continue;
                 }
                 if (rawVal instanceof List<?> listVal) {
-                    for (Object item : listVal) {
-                        if (item == null) {
-                            continue;
+                    OpenApiParameterSpec paramSpec = querySpecs.get(key);
+                    boolean explode = paramSpec == null || paramSpec.explode();
+                    if (explode) {
+                        for (Object item : listVal) {
+                            if (item == null) {
+                                continue;
+                            }
+                            String s = stringifyScalar(item, "query." + key);
+                            validateQueryValue(s, "query." + key);
+                            encodedPairs.add(encodeQueryPair(key, s));
                         }
-                        String s = stringifyScalar(item, "query." + key);
-                        validateQueryValue(s, "query." + key);
-                        encodedPairs.add(encodeQueryPair(key, s));
+                    } else {
+                        List<String> encodedItems = new ArrayList<>();
+                        for (Object item : listVal) {
+                            if (item == null) {
+                                continue;
+                            }
+                            String s = stringifyScalar(item, "query." + key);
+                            validateQueryValue(s, "query." + key);
+                            encodedItems.add(encodeQueryComponent(s));
+                        }
+                        if (!encodedItems.isEmpty()) {
+                            encodedPairs.add(encodeQueryComponent(key) + "=" + String.join(",", encodedItems));
+                        }
                     }
                 } else {
                     String s = stringifyScalar(rawVal, "query." + key);
@@ -293,8 +329,14 @@ public class OpenApiConnector {
             }
         }
 
+        String urlString = fullUrl.toString();
+        if (urlString.getBytes(StandardCharsets.UTF_8).length > MAX_TARGET_URI_BYTES) {
+            throw ApiLinkException.invalidArguments(
+                    "Resolved target URI exceeds maximum allowed length of " + MAX_TARGET_URI_BYTES + " bytes");
+        }
+
         try {
-            return URI.create(fullUrl.toString());
+            return URI.create(urlString);
         } catch (IllegalArgumentException ex) {
             throw ApiLinkException.invalidArguments("Resolved target URI is invalid");
         }
@@ -314,29 +356,75 @@ public class OpenApiConnector {
                 : "";
 
         Map<String, String> result = new LinkedHashMap<>();
+        Map<String, String> lowerToKey = new LinkedHashMap<>();
+
+        // 1. Safe built-in defaults
+        putCaseInsensitiveHeader(result, lowerToKey, HttpHeaders.ACCEPT, DEFAULT_ACCEPT_HEADER);
+        putCaseInsensitiveHeader(result, lowerToKey, HttpHeaders.USER_AGENT, DEFAULT_USER_AGENT);
+
+        // 2. Service-configured static default-headers (case-insensitively deduplicated)
+        Set<String> lockedDefaultHeadersLower = new java.util.HashSet<>();
+        for (Map.Entry<String, String> entry : serviceConfig.defaultHeaders().entrySet()) {
+            String name = entry.getKey();
+            String val = entry.getValue();
+            if (!OutboundHeaderPolicy.isValidHeaderName(name)) {
+                throw ApiLinkException.invalidArguments("Invalid configured default header name: " + name);
+            }
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (OutboundHeaderPolicy.isForbiddenHeaderName(name)
+                    || lower.equals(configuredStaticHeader)
+                    || lower.equals(credentialHeaderLower)) {
+                throw ApiLinkException.invalidArguments("Forbidden configured default header: " + name);
+            }
+            if (val == null || OutboundHeaderPolicy.containsIllegalHeaderValueChar(val)) {
+                throw ApiLinkException.invalidArguments(
+                        "Configured default header value contains illegal control characters: " + name);
+            }
+            putCaseInsensitiveHeader(result, lowerToKey, name, val);
+            lockedDefaultHeadersLower.add(lower);
+        }
+
+        // 3. Runtime per-call operation headers (cannot override forbidden, auth, or service default-headers)
         for (Map.Entry<String, Object> entry : headerParams.entrySet()) {
             String name = entry.getKey();
             Object rawVal = entry.getValue();
             if (rawVal == null) {
                 continue;
             }
-            if (name == null || !HEADER_NAME_PATTERN.matcher(name).matches()) {
+            if (!OutboundHeaderPolicy.isValidHeaderName(name)) {
                 throw ApiLinkException.invalidArguments("Invalid header name: " + name);
             }
             String lower = name.toLowerCase(Locale.ROOT);
-            if (FORBIDDEN_HEADERS.contains(lower)
-                    || lower.startsWith("x-forwarded-")
+            if (OutboundHeaderPolicy.isForbiddenHeaderName(name)
                     || lower.equals(configuredStaticHeader)
                     || lower.equals(credentialHeaderLower)) {
                 throw ApiLinkException.invalidArguments("Forbidden outbound header: " + name);
             }
+            if (lockedDefaultHeadersLower.contains(lower)) {
+                throw ApiLinkException.invalidArguments(
+                        "Runtime caller cannot override configured service default header: " + name);
+            }
             String val = stringifyScalar(rawVal, "headers." + name);
-            if (containsIllegalHeaderValueChar(val)) {
+            if (OutboundHeaderPolicy.containsIllegalHeaderValueChar(val)) {
                 throw ApiLinkException.invalidArguments("Header value contains illegal control characters: " + name);
             }
-            result.put(name, val);
+            putCaseInsensitiveHeader(result, lowerToKey, name, val);
         }
         return result;
+    }
+
+    private static void putCaseInsensitiveHeader(
+            Map<String, String> headers,
+            Map<String, String> lowerToKey,
+            String name,
+            String value
+    ) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        String previousKey = lowerToKey.put(lower, name);
+        if (previousKey != null && !previousKey.equals(name)) {
+            headers.remove(previousKey);
+        }
+        headers.put(name, value);
     }
 
     private static void validatePathSegment(String value, String fieldName) {
@@ -361,16 +449,6 @@ public class OpenApiConnector {
             throw ApiLinkException.invalidArguments(
                     "Disallowed path delimiter or traversal sequence in " + fieldName);
         }
-    }
-
-    private static boolean containsIllegalHeaderValueChar(String value) {
-        for (int i = 0; i < value.length(); i++) {
-            char ch = value.charAt(i);
-            if ((ch < 0x20 && ch != '\t') || ch == 0x7F) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static boolean containsAsciiControlChar(String value) {
@@ -459,10 +537,12 @@ public class OpenApiConnector {
         return String.valueOf(value);
     }
 
-    private static String firstNonBlank(String primary, String fallback) {
-        if (primary != null && !primary.isBlank()) {
-            return primary;
+    private static String firstNonBlank(String... candidates) {
+        for (String candidate : candidates) {
+            if (candidate != null && !candidate.isBlank()) {
+                return candidate;
+            }
         }
-        return (fallback != null && !fallback.isBlank()) ? fallback : "";
+        return "";
     }
 }

@@ -95,7 +95,19 @@ class ApiLinkContextLoadIT {
                     "apilink.services.shop.auth.header-name=Authorization",
                     "apilink.services.shop.auth.header-prefix=Bearer ",
                     "apilink.services.shop.auth.value=test-static-upstream-token",
-                    "apilink.services.shop.expose.operation-ids[0]=listOrders"
+                    "apilink.services.shop.expose.operation-ids[0]=listOrders",
+                    "apilink.services.billing.spec-path=classpath:specs/local-mock-commerce-oas30.yaml",
+                    "apilink.services.billing.spec-sha256=" + TEST_SPEC_SHA256,
+                    "apilink.services.billing.base-url=https://api.billing.example.test",
+                    "apilink.services.billing.allowed-hosts[0]=api.billing.example.test",
+                    "apilink.services.billing.allowed-hosts[1]=auth.billing.example.test",
+                    "apilink.services.billing.auth.type=oauth2-client-credentials",
+                    "apilink.services.billing.auth.token-url=https://auth.billing.example.test/oauth/token",
+                    "apilink.services.billing.auth.client-id=billing-client",
+                    "apilink.services.billing.auth.client-secret=billing-secret",
+                    "apilink.services.billing.auth.client-auth-method=client_secret_basic",
+                    "apilink.services.billing.auth.scopes[0]=invoices.read",
+                    "apilink.services.billing.expose.operation-ids[0]=listOrders"
             }
     )
     class StaticOnlyStartup {
@@ -125,7 +137,39 @@ class ApiLinkContextLoadIT {
 
             ResponseEntity<String> response = postMcpToolsList(port);
             assertThat(response.getStatusCode().value()).isEqualTo(200);
-            assertThat(response.getBody()).contains("phase0__ping");
+            assertThat(response.getBody())
+                    .contains("phase0__ping")
+                    .contains("billing__listOrders");
+
+            RestClient client = RestClient.builder()
+                    .baseUrl("http://127.0.0.1:" + port)
+                    .build();
+
+            // Always-on GET /admin/services works with zero DB beans and requires admin token
+            ResponseEntity<String> adminServices = client.get()
+                    .uri("/admin/services")
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + TEST_ADMIN_TOKEN)
+                    .retrieve()
+                    .toEntity(String.class);
+            assertThat(adminServices.getStatusCode().value()).isEqualTo(200);
+            assertThat(adminServices.getHeaders().getFirst(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+            assertThat(adminServices.getBody())
+                    .contains("\"oauthEnabled\":false")
+                    .contains("\"serviceId\":\"billing\"")
+                    .contains("\"serviceId\":\"shop\"")
+                    .doesNotContain("billing-secret")
+                    .doesNotContain("test-static-upstream-token");
+
+            // Conditional GET /admin/oauth/status returns 404 with no-store when apilink.oauth.enabled=false
+            ResponseEntity<String> oauthStatusRes = client.get()
+                    .uri("/admin/oauth/status")
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + TEST_ADMIN_TOKEN)
+                    .exchange((req, res) -> ResponseEntity.status(res.getStatusCode())
+                            .headers(res.getHeaders())
+                            .body(res.bodyTo(String.class)));
+            assertThat(oauthStatusRes.getStatusCode().value()).isEqualTo(404);
+            assertThat(oauthStatusRes.getHeaders().getFirst(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+            assertThat(oauthStatusRes.getHeaders().getFirst("Referrer-Policy")).isEqualTo("no-referrer");
         }
     }
 
