@@ -66,9 +66,12 @@ class OAuth2SetupControllerTest {
 
     @Test
     void startOAuthLinkInsertsNullStateAndBrowserBindingHashesForV2Schema() {
-        ResponseEntity<Map<String, Object>> res = controller.startOAuthLink("shop");
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/admin/oauth/shop/start");
+        request.addHeader("X-Correlation-Id", "corr-start-123");
+        ResponseEntity<Map<String, Object>> res = controller.startOAuthLink("shop", request);
 
         assertThat(res.getStatusCode().value()).isEqualTo(200);
+        assertThat(res.getHeaders().getFirst("X-Correlation-Id")).isEqualTo("corr-start-123");
         assertThat(res.getBody()).containsKeys("launchUrl", "expiresAt");
 
         ArgumentCaptor<PendingFlowRecord> captor = ArgumentCaptor.forClass(PendingFlowRecord.class);
@@ -135,10 +138,13 @@ class OAuth2SetupControllerTest {
         when(tokenVault.reencryptToken(any(), eq(0L), eq("v1"))).thenReturn(true);
         when(tokenVault.reencryptToken(any(), eq(3L), eq("v1"))).thenReturn(false);
 
-        ResponseEntity<Map<String, Object>> res = controller.rotateEncryptionKeys();
+        MockHttpServletRequest rotateReq = new MockHttpServletRequest("POST", "/admin/oauth/rotate-keys");
+        rotateReq.addHeader("X-Correlation-Id", "corr-rotate-456");
+        ResponseEntity<Map<String, Object>> res = controller.rotateEncryptionKeys(rotateReq);
 
         assertThat(res.getStatusCode().value()).isEqualTo(200);
         assertThat(res.getHeaders().getFirst(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+        assertThat(res.getHeaders().getFirst("X-Correlation-Id")).isEqualTo("corr-rotate-456");
         assertThat(res.getBody())
                 .containsEntry("activeKeyId", "v2")
                 .containsEntry("rotatedCount", 1)
@@ -241,6 +247,186 @@ class OAuth2SetupControllerTest {
                 .doesNotContain("evil.example.com")
                 .doesNotContain("forged-state")
                 .doesNotContain("evil-client");
+    }
+
+    @Test
+    void getOAuthStatusListsOnlyConfiguredAuthCodeServicesSortedAndOmitsOrphans() {
+        ApiLinkProperties props = multiServiceProperties();
+        OAuth2SetupController multiController = new OAuth2SetupController(
+                props, tokenVault, tokenCipher, tokenClient, tokenCoordinator,
+                auditLogger, true, new SecureRandom(), FIXED_CLOCK);
+
+        OAuthTokenStatusRecord shopRow = new OAuthTokenStatusRecord(
+                "default", "shop", OAuthTokenRecord.Status.ACTIVE, "v1",
+                true, "Bearer", "orders.read", NOW.plusSeconds(3600), null, null, 2L, NOW);
+        OAuthTokenStatusRecord orphanRow = new OAuthTokenStatusRecord(
+                "default", "retired_service", OAuthTokenRecord.Status.ACTIVE, "v1",
+                false, "Bearer", "legacy.read", NOW.plusSeconds(600), null, null, 0L, NOW);
+        when(tokenVault.findAllTokenStatusesByOwner("default")).thenReturn(List.of(orphanRow, shopRow));
+
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/admin/oauth/status");
+        request.addHeader("X-Correlation-Id", "corr-status-1");
+
+        ResponseEntity<OAuth2SetupController.OAuthStatusResponse> res = multiController.getOAuthStatus(request);
+
+        assertThat(res.getStatusCode().value()).isEqualTo(200);
+        assertThat(res.getHeaders().getFirst(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+        assertThat(res.getHeaders().getFirst("Referrer-Policy")).isEqualTo("no-referrer");
+        assertThat(res.getHeaders().getFirst("X-Correlation-Id")).isEqualTo("corr-status-1");
+
+        OAuth2SetupController.OAuthStatusResponse body = res.getBody();
+        assertThat(body).isNotNull();
+        assertThat(body.ownerId()).isEqualTo("default");
+        assertThat(body.activeKeyId()).isEqualTo("v2");
+        assertThat(body.services()).hasSize(2);
+
+        // Alphabetical order: crm (UNLINKED), shop (ACTIVE, needsKeyRotation=true); static_svc & m2m_svc & orphan omitted
+        OAuth2SetupController.OAuthServiceStatus crm = body.services().get(0);
+        assertThat(crm.serviceId()).isEqualTo("crm");
+        assertThat(crm.status()).isEqualTo("UNLINKED");
+        assertThat(crm.keyId()).isNull();
+        assertThat(crm.needsKeyRotation()).isFalse();
+        assertThat(crm.hasRefreshToken()).isFalse();
+        assertThat(crm.version()).isNull();
+
+        OAuth2SetupController.OAuthServiceStatus shop = body.services().get(1);
+        assertThat(shop.serviceId()).isEqualTo("shop");
+        assertThat(shop.status()).isEqualTo("ACTIVE");
+        assertThat(shop.keyId()).isEqualTo("v1");
+        assertThat(shop.needsKeyRotation()).isTrue();
+        assertThat(shop.hasRefreshToken()).isTrue();
+        assertThat(shop.tokenType()).isEqualTo("Bearer");
+        assertThat(shop.scopes()).isEqualTo("orders.read");
+        assertThat(shop.accessTokenExpiresAt()).isEqualTo(NOW.plusSeconds(3600).toString());
+        assertThat(shop.refreshTokenExpiresAt()).isNull();
+        assertThat(shop.version()).isEqualTo(2L);
+        assertThat(shop.updatedAt()).isEqualTo(NOW.toString());
+    }
+
+    @Test
+    void unlinkOAuthServiceHandlesSuccessIdempotency404And400() {
+        ApiLinkProperties props = multiServiceProperties();
+        OAuth2SetupController multiController = new OAuth2SetupController(
+                props, tokenVault, tokenCipher, tokenClient, tokenCoordinator,
+                auditLogger, true, new SecureRandom(), FIXED_CLOCK);
+
+        MockHttpServletRequest req = new MockHttpServletRequest("DELETE", "/admin/oauth/shop");
+        req.addHeader("X-Correlation-Id", "corr-unlink-1");
+
+        // 404 unknown service
+        ResponseEntity<Map<String, Object>> unknown = multiController.unlinkOAuthService("nonexistent", req);
+        assertThat(unknown.getStatusCode().value()).isEqualTo(404);
+        assertThat(unknown.getHeaders().getFirst(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+        assertThat(unknown.getHeaders().getFirst("Referrer-Policy")).isEqualTo("no-referrer");
+
+        // 400 static-header service
+        ResponseEntity<Map<String, Object>> staticSvc = multiController.unlinkOAuthService("static_svc", req);
+        assertThat(staticSvc.getStatusCode().value()).isEqualTo(400);
+        assertThat(staticSvc.getHeaders().getFirst(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+
+        // 400 oauth2-client-credentials service
+        ResponseEntity<Map<String, Object>> m2mSvc = multiController.unlinkOAuthService("m2m_svc", req);
+        assertThat(m2mSvc.getStatusCode().value()).isEqualTo(400);
+
+        // 200 first unlink removes token + pending flow
+        OwnerServiceKey shopKey = OwnerServiceKey.forDefaultOwner("shop");
+        when(tokenVault.deleteTokenAndPendingFlows(shopKey))
+                .thenReturn(new JdbcTokenVault.DeleteResult(1, 2))
+                .thenReturn(new JdbcTokenVault.DeleteResult(0, 0));
+
+        ResponseEntity<Map<String, Object>> first = multiController.unlinkOAuthService("shop", req);
+        assertThat(first.getStatusCode().value()).isEqualTo(200);
+        assertThat(first.getHeaders().getFirst(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+        assertThat(first.getHeaders().getFirst("Referrer-Policy")).isEqualTo("no-referrer");
+        assertThat(first.getHeaders().getFirst("X-Correlation-Id")).isEqualTo("corr-unlink-1");
+        assertThat(first.getBody())
+                .containsEntry("serviceId", "shop")
+                .containsEntry("ownerId", "default")
+                .containsEntry("unlinked", true)
+                .containsEntry("tokensDeleted", 1)
+                .containsEntry("pendingFlowsDeleted", 2)
+                .containsEntry("upstreamRevoked", false);
+
+        // 200 repeat unlink is idempotent
+        ResponseEntity<Map<String, Object>> second = multiController.unlinkOAuthService("shop", req);
+        assertThat(second.getStatusCode().value()).isEqualTo(200);
+        assertThat(second.getBody())
+                .containsEntry("unlinked", false)
+                .containsEntry("tokensDeleted", 0)
+                .containsEntry("pendingFlowsDeleted", 0)
+                .containsEntry("upstreamRevoked", false);
+    }
+
+    @Test
+    void unlinkAndCallbackFailClosedWith503WhenStripeLockIsBusy() {
+        OAuth2TokenCoordinator busyCoordinator = mock(OAuth2TokenCoordinator.class);
+        when(busyCoordinator.tryExecuteWithKeyLock(any(), any())).thenReturn(Optional.empty());
+        OAuth2SetupController busyController = new OAuth2SetupController(
+                testProperties(), tokenVault, tokenCipher, tokenClient, busyCoordinator,
+                auditLogger, true, new SecureRandom(), FIXED_CLOCK);
+
+        // DELETE returns 503 + Retry-After: 5
+        MockHttpServletRequest deleteReq = new MockHttpServletRequest("DELETE", "/admin/oauth/shop");
+        ResponseEntity<Map<String, Object>> deleteRes = busyController.unlinkOAuthService("shop", deleteReq);
+        assertThat(deleteRes.getStatusCode().value()).isEqualTo(503);
+        assertThat(deleteRes.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)).isEqualTo("5");
+        assertThat(deleteRes.getHeaders().getFirst(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+        assertThat(deleteRes.getHeaders().getFirst("Referrer-Policy")).isEqualTo("no-referrer");
+        verify(tokenVault, never()).deleteTokenAndPendingFlows(any());
+
+        // Callback returns 503 + clears binding cookie when upsert lock is busy
+        PendingFlowRecord consumed = new PendingFlowRecord(
+                OAuth2SetupController.sha256Hex("state-busy"),
+                OAuth2SetupController.sha256Hex("ticket-busy"),
+                "default", "shop", "v2", null, null,
+                OAuth2SetupController.sha256Hex("nonce-busy"),
+                NOW, NOW.plusSeconds(300), NOW);
+        when(tokenVault.consumePendingState(
+                OAuth2SetupController.sha256Hex("state-busy"),
+                "shop",
+                OAuth2SetupController.sha256Hex("nonce-busy")))
+                .thenReturn(Optional.of(consumed));
+        when(tokenClient.exchangeAuthorizationCode(eq("shop"), eq("code-busy"), anyString(), eq(null)))
+                .thenReturn(new OAuth2TokenClient.TokenResponse(
+                        "access-new", "refresh-new", "Bearer", "orders.read",
+                        NOW.plusSeconds(3600), null));
+
+        MockHttpServletRequest cbReq = new MockHttpServletRequest("GET", "/oauth/shop/callback");
+        cbReq.setCookies(new Cookie(OAuth2SetupController.BINDING_COOKIE_NAME, "nonce-busy"));
+        ResponseEntity<String> cbRes = busyController.handleOAuthCallback("shop", "code-busy", "state-busy", null, cbReq);
+        assertThat(cbRes.getStatusCode().value()).isEqualTo(503);
+        assertThat(cbRes.getHeaders().getFirst(HttpHeaders.SET_COOKIE)).contains("Max-Age=0");
+        verify(tokenVault, never()).upsertInitialToken(any());
+    }
+
+    private static ApiLinkProperties multiServiceProperties() {
+        ApiLinkProperties base = testProperties();
+        ApiLinkProperties.ServiceConfig shop = base.services().get("shop");
+        ApiLinkProperties.ServiceConfig crm = new ApiLinkProperties.ServiceConfig(
+                shop.specPath(), shop.specSha256(), "https://api.crm.example.com",
+                List.of("api.crm.example.com", "auth.crm.example.com"),
+                3000, 15000, shop.auth(), shop.expose());
+        ApiLinkProperties.ServiceConfig staticSvc = new ApiLinkProperties.ServiceConfig(
+                shop.specPath(), shop.specSha256(), "https://api.static.example.com",
+                List.of("api.static.example.com"), 3000, 15000,
+                new ApiLinkProperties.AuthConfig(
+                        "static-header", null, null, null, null, null, List.of(), null, null, null,
+                        Map.of(), Map.of(), "Authorization", "Bearer ", "static-secret"),
+                shop.expose());
+        ApiLinkProperties.ServiceConfig m2mSvc = new ApiLinkProperties.ServiceConfig(
+                shop.specPath(), shop.specSha256(), "https://api.m2m.example.com",
+                List.of("api.m2m.example.com", "auth.m2m.example.com"), 3000, 15000,
+                new ApiLinkProperties.AuthConfig(
+                        "oauth2-client-credentials", null, "https://auth.m2m.example.com/oauth/token",
+                        "m2m-client", "m2m-secret", "client_secret_basic", List.of("read"), " ",
+                        null, 60, Map.of(), Map.of(), null, null, null),
+                shop.expose());
+        java.util.Map<String, ApiLinkProperties.ServiceConfig> map = new java.util.LinkedHashMap<>();
+        map.put("shop", shop);
+        map.put("static_svc", staticSvc);
+        map.put("m2m_svc", m2mSvc);
+        map.put("crm", crm);
+        return new ApiLinkProperties(1, base.security(), base.oauth(), base.defaults(), map);
     }
 
     private OAuthTokenRecord encryptedRow(

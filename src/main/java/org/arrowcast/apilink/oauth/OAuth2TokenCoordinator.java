@@ -421,6 +421,11 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
         return lockStripes[spread & (LOCK_STRIPE_COUNT - 1)];
     }
 
+    void clearForceRefreshEpoch(OwnerServiceKey key) {
+        Objects.requireNonNull(key, "key must not be null");
+        forceRefreshEpochs.invalidate(key);
+    }
+
     long forceRefreshEpochCacheSize() {
         forceRefreshEpochs.cleanUp();
         return forceRefreshEpochs.estimatedSize();

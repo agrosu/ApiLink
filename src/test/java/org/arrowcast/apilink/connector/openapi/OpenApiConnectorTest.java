@@ -62,6 +62,9 @@ class OpenApiConnectorTest {
     private final AtomicReference<String> lastContentType = new AtomicReference<>();
     private final AtomicReference<String> lastAuthHeader = new AtomicReference<>();
     private final AtomicReference<String> lastTenantHeader = new AtomicReference<>();
+    private final AtomicReference<List<String>> lastAcceptHeaders = new AtomicReference<>();
+    private final AtomicReference<List<String>> lastUserAgentHeaders = new AtomicReference<>();
+    private final AtomicReference<String> lastApiVersionHeader = new AtomicReference<>();
     private final AtomicReference<String> lastBody = new AtomicReference<>();
 
     @BeforeAll
@@ -90,6 +93,14 @@ class OpenApiConnectorTest {
                 exchange.getResponseHeaders().set("Retry-After", "Mon, 30 Nov 2026 12:01:30 GMT");
                 exchange.getResponseHeaders().set("X-Correlation-Id", "corr-date-429");
                 respond(exchange, 429, "{\"error\":\"too_many_requests\"}".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            if (path.endsWith("/rate-limited-reset")) {
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                long resetEpoch = FIXED_CLOCK.instant().getEpochSecond() + 125L;
+                exchange.getResponseHeaders().set("X-Rate-Limit-Reset", String.valueOf(resetEpoch));
+                exchange.getResponseHeaders().set("X-Transaction-Id", "txn-reset-429");
+                respond(exchange, 429, "{\"error\":\"rate_limit_exceeded\"}".getBytes(StandardCharsets.UTF_8));
                 return;
             }
             if (path.endsWith("/oversized")) {
@@ -122,6 +133,12 @@ class OpenApiConnectorTest {
             exchange.getResponseHeaders().set("Content-Length", "5000000");
             exchange.sendResponseHeaders(200, -1);
             exchange.close();
+        });
+
+        server.createContext("/v2/posts", exchange -> {
+            recordRequest(exchange);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            respond(exchange, 200, "{\"data\":[]}".getBytes(StandardCharsets.UTF_8));
         });
 
         server.start();
@@ -300,6 +317,8 @@ class OpenApiConnectorTest {
             "Connection",
             "TE",
             "Proxy-Authorization",
+            "Accept-Encoding",
+            "accept-encoding",
             "X-Forwarded-For",
             "X-Forwarded-Host",
             "X-Api-Key"
@@ -398,6 +417,112 @@ class OpenApiConnectorTest {
         assertThat(dateOut.statusCode()).isEqualTo(429);
         assertThat(dateOut.upstreamRequestId()).isEqualTo("corr-date-429");
         assertThat(dateOut.retryAfterSeconds()).hasValue(90L);
+
+        ToolCall resetCall = call("catalog__getCategory", Map.of(
+                "path", Map.of("categoryId", "rate-limited-reset"),
+                "query", Map.of("includeArchived", false)
+        ));
+        ToolExecutionOutput resetOut = connector.execute(resetCall, STATIC_CREDENTIAL);
+        assertThat(resetOut.statusCode()).isEqualTo(429);
+        assertThat(resetOut.upstreamRequestId()).isEqualTo("txn-reset-429");
+        assertThat(resetOut.retryAfterSeconds()).hasValue(125L);
+    }
+
+    @Test
+    void serializesExplodeFalseQueryArraysEnforcesMaxUriLengthAppliesDefaultHeadersAndPlusJsonBody() {
+        String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+        ApiLinkProperties.AuthConfig auth = new ApiLinkProperties.AuthConfig(
+                ApiLinkProperties.AuthConfig.TYPE_STATIC_HEADER,
+                null, null, null, null, null, null, null, null, null, null, null,
+                "X-Api-Key", "", "secret-static-token"
+        );
+        ApiLinkProperties.ServiceConfig customService = new ApiLinkProperties.ServiceConfig(
+                FIXTURE_PATH, fixtureSha256, baseUrl, List.of("127.0.0.1"),
+                3000, 15000, auth,
+                new ApiLinkProperties.ExposeConfig(List.of("listPosts"), List.of(), List.of()),
+                Map.of(
+                        "accept", "application/vnd.custom+json",
+                        "X-Api-Version", "2026-12-01"
+                ),
+                null, null, null
+        );
+        ApiLinkProperties props = new ApiLinkProperties(
+                1,
+                new ApiLinkProperties.SecurityProperties(List.of("m".repeat(32)), List.of("a".repeat(32)), 65536, List.of()),
+                new ApiLinkProperties.OAuthProperties(false, "", 300, 30, "v1", Map.of()),
+                ApiLinkProperties.DefaultsProperties.standard(),
+                Map.of("catalog", customService)
+        );
+        SharedHttpClientConfig.ServiceRestClients clients =
+                SharedHttpClientConfig.buildServiceRestClients(oauthHttpClient, openApiHttpClient, props, true);
+
+        OpenApiOperationSpec listPostsOp = new OpenApiOperationSpec(
+                "catalog__listPosts", "catalog", "List posts", "GET", "/v2/posts",
+                org.arrowcast.apilink.spi.ActionType.READ,
+                List.of(
+                        new OpenApiParameterSpec("post.fields", "query", false, Map.of("type", "array"), "form", false),
+                        new OpenApiParameterSpec("tags", "query", false, Map.of("type", "array"), "form", true),
+                        new OpenApiParameterSpec("empty", "query", false, Map.of("type", "array"), "form", false)
+                ),
+                null, false, Map.of()
+        );
+        OpenApiOperationSpec patchPostOp = new OpenApiOperationSpec(
+                "catalog__patchPost", "catalog", "Patch post", "PATCH", "/v2/posts",
+                org.arrowcast.apilink.spi.ActionType.WRITE,
+                List.of(), "application/merge-patch+json", true, Map.of()
+        );
+
+        OpenApiConnector customConnector = new OpenApiConnector(
+                props,
+                Map.of("catalog__listPosts", listPostsOp, "catalog__patchPost", patchPostOp),
+                clients, new BoundedStreamReader(), new ObjectMapper(), FIXED_CLOCK);
+
+        // 1. explode: false joins individually RFC-3986-encoded elements with literal ',' (NOT %2C); empty list omitted
+        ToolCall queryCall = call("catalog__listPosts", Map.of(
+                "query", new java.util.LinkedHashMap<>(Map.of(
+                        "post.fields", List.of("created_at", "author id", "a,b"),
+                        "tags", List.of("news", "tech"),
+                        "empty", List.of()
+                ))
+        ));
+        ToolExecutionOutput out = customConnector.execute(queryCall, STATIC_CREDENTIAL);
+        assertThat(out.statusCode()).isEqualTo(200);
+        assertThat(lastRawUri.get())
+                .contains("post.fields=created_at,author%20id,a%2Cb")
+                .contains("tags=news&tags=tech")
+                .doesNotContain("empty=");
+
+        // 2. Default headers: Accept deduplicated (custom replaces built-in), built-in User-Agent sent, custom version sent
+        assertThat(lastAcceptHeaders.get()).containsExactly("application/vnd.custom+json");
+        assertThat(lastUserAgentHeaders.get()).containsExactly(OpenApiConnector.DEFAULT_USER_AGENT);
+        assertThat(lastApiVersionHeader.get()).isEqualTo("2026-12-01");
+
+        // 3. Runtime caller attempting to override configured service default header fails closed
+        ToolCall overrideAttempt = call("catalog__listPosts", Map.of(
+                "headers", Map.of("x-api-version", "1999-01-01")
+        ));
+        assertThatThrownBy(() -> customConnector.validateCallInputs(overrideAttempt))
+                .isInstanceOf(ApiLinkException.class)
+                .satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
+                        .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
+
+        // 4. Resolved URI exceeding 8192 bytes fails closed with INVALID_ARGUMENTS before HTTP
+        int countBefore = requestCount.get();
+        ToolCall hugeUriCall = call("catalog__listPosts", Map.of(
+                "query", Map.of("q", "a".repeat(OpenApiConnector.MAX_TARGET_URI_BYTES))
+        ));
+        assertThatThrownBy(() -> customConnector.execute(hugeUriCall, STATIC_CREDENTIAL))
+                .isInstanceOf(ApiLinkException.class)
+                .satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
+                        .isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
+        assertThat(requestCount.get()).isEqualTo(countBefore);
+
+        // 5. application/merge-patch+json serialized as JSON with declared Content-Type
+        ToolCall patchCall = call("catalog__patchPost", Map.of("body", Map.of("title", "Updated")));
+        ToolExecutionOutput patchOut = customConnector.execute(patchCall, STATIC_CREDENTIAL);
+        assertThat(patchOut.statusCode()).isEqualTo(200);
+        assertThat(lastContentType.get()).startsWith("application/merge-patch+json");
+        assertThat(lastBody.get()).isEqualTo("{\"title\":\"Updated\"}");
     }
 
     @Test
@@ -471,6 +596,9 @@ class OpenApiConnectorTest {
         lastContentType.set(exchange.getRequestHeaders().getFirst("Content-Type"));
         lastAuthHeader.set(exchange.getRequestHeaders().getFirst("X-Api-Key"));
         lastTenantHeader.set(exchange.getRequestHeaders().getFirst("X-Tenant-Hint"));
+        lastAcceptHeaders.set(exchange.getRequestHeaders().get("Accept"));
+        lastUserAgentHeaders.set(exchange.getRequestHeaders().get("User-Agent"));
+        lastApiVersionHeader.set(exchange.getRequestHeaders().getFirst("X-Api-Version"));
         byte[] reqBytes = exchange.getRequestBody().readAllBytes();
         lastBody.set(new String(reqBytes, StandardCharsets.UTF_8));
     }

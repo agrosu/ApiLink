@@ -383,6 +383,129 @@ class ApiLinkConfigValidatorTest {
     }
 
     @Test
+    void validatesOAuth2ClientCredentialsAuthStrategyWithoutDatabase() {
+        ApiLinkProperties base = staticOnlyProperties();
+        ApiLinkProperties.ServiceConfig svc = base.services().get("inventory");
+
+        ApiLinkProperties validBasic = withService(base, "billing", new ApiLinkProperties.ServiceConfig(
+                svc.specPath(), svc.specSha256(),
+                "https://api.billing.example.com",
+                List.of("api.billing.example.com", "auth.billing.example.com"),
+                null, null,
+                new ApiLinkProperties.AuthConfig(
+                        "oauth2-client-credentials",
+                        null,
+                        "https://auth.billing.example.com/oauth/token",
+                        "billing-client",
+                        "billing-secret",
+                        "client_secret_basic",
+                        List.of("invoices.read"),
+                        " ",
+                        null,
+                        60,
+                        Map.of(),
+                        Map.of("audience", "https://api.billing.example.com"),
+                        null, null, null),
+                svc.expose()));
+        assertThatCode(() -> validator(validBasic).validate()).doesNotThrowAnyException();
+
+        ApiLinkProperties validPost = withService(base, "billing", new ApiLinkProperties.ServiceConfig(
+                svc.specPath(), svc.specSha256(),
+                "https://api.billing.example.com",
+                List.of("api.billing.example.com", "auth.billing.example.com"),
+                null, null,
+                new ApiLinkProperties.AuthConfig(
+                        "oauth2-client-credentials",
+                        null,
+                        "https://auth.billing.example.com/oauth/token",
+                        "billing-client",
+                        "billing-secret",
+                        "client_secret_post",
+                        List.of(),
+                        " ",
+                        null,
+                        60,
+                        Map.of(),
+                        Map.of(),
+                        null, null, null),
+                svc.expose()));
+        assertThatCode(() -> validator(validPost).validate()).doesNotThrowAnyException();
+
+        ApiLinkProperties noneAuthMethod = withService(base, "billing", new ApiLinkProperties.ServiceConfig(
+                svc.specPath(), svc.specSha256(),
+                "https://api.billing.example.com",
+                List.of("api.billing.example.com", "auth.billing.example.com"),
+                null, null,
+                new ApiLinkProperties.AuthConfig(
+                        "oauth2-client-credentials",
+                        null,
+                        "https://auth.billing.example.com/oauth/token",
+                        "billing-client",
+                        "billing-secret",
+                        "none",
+                        List.of(),
+                        " ",
+                        null,
+                        60,
+                        Map.of(),
+                        Map.of(),
+                        null, null, null),
+                svc.expose()));
+        assertThatThrownBy(() -> validator(noneAuthMethod).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("client-auth-method")
+                .hasMessageContaining("oauth2-client-credentials");
+
+        ApiLinkProperties mixedFields = withService(base, "billing", new ApiLinkProperties.ServiceConfig(
+                svc.specPath(), svc.specSha256(),
+                "https://api.billing.example.com",
+                List.of("api.billing.example.com", "auth.billing.example.com"),
+                null, null,
+                new ApiLinkProperties.AuthConfig(
+                        "oauth2-client-credentials",
+                        null,
+                        "https://auth.billing.example.com/oauth/token",
+                        "billing-client",
+                        "billing-secret",
+                        "client_secret_basic",
+                        List.of(),
+                        " ",
+                        null,
+                        60,
+                        Map.of("prompt", "consent"),
+                        Map.of(),
+                        null, null, null),
+                svc.expose()));
+        assertThatThrownBy(() -> validator(mixedFields).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("must not mix authorization-code or static-header fields");
+
+        ApiLinkProperties mixedPkce = withService(base, "billing", new ApiLinkProperties.ServiceConfig(
+                svc.specPath(), svc.specSha256(),
+                "https://api.billing.example.com",
+                List.of("api.billing.example.com", "auth.billing.example.com"),
+                null, null,
+                new ApiLinkProperties.AuthConfig(
+                        "oauth2-client-credentials",
+                        null,
+                        "https://auth.billing.example.com/oauth/token",
+                        "billing-client",
+                        "billing-secret",
+                        "client_secret_basic",
+                        List.of(),
+                        " ",
+                        true,
+                        60,
+                        Map.of(),
+                        Map.of(),
+                        null, null, null),
+                svc.expose()));
+        assertThatThrownBy(() -> validator(mixedPkce).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("must not mix authorization-code or static-header fields");
+    }
+
+    @Test
     void rejectsUnknownConfigurationFieldsAtBindingTime() {
         ApplicationContextRunner runner = new ApplicationContextRunner()
                 .withUserConfiguration(PropertiesBindingTestConfig.class)
@@ -398,6 +521,232 @@ class ApiLinkConfigValidatorTest {
             assertThat(context.getStartupFailure().getMessage())
                     .contains("apilink");
         });
+    }
+
+    @Test
+    void validatesDefaultHeadersPerServiceOverridesAliasesAndResponseProjections() {
+        ApiLinkProperties base = staticOnlyProperties();
+        ApiLinkProperties.ServiceConfig inv = base.services().get("inventory");
+
+        // 1. Valid Phase 3 service configuration passes
+        ApiLinkProperties valid = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
+                inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(), 3000, 15000,
+                inv.auth(),
+                new ApiLinkProperties.ExposeConfig(
+                        List.of("repos/get"),
+                        List.of(),
+                        List.of(),
+                        List.of(new ApiLinkProperties.ToolNameAlias("repos/get", "getRepo")),
+                        Map.of("inventory__getRepo", new ApiLinkProperties.ResponseProjectionConfig(
+                                List.of("items[].id", "[].status", "customer.address.city"), List.of()))
+                ),
+                Map.of("Accept", "application/vnd.github+json", "X-Api-Version", "2022-11-28"),
+                32_768,
+                new ApiLinkProperties.ServiceRateLimitOverride(120, 10, 60),
+                new ApiLinkProperties.ServicePiiRedactionOverride(
+                        List.of("taxId"), Map.of("customerCode", "CUST-[0-9]{8}"))
+        ));
+        assertThatCode(() -> validator(valid).validate()).doesNotThrowAnyException();
+        // default-headers values must be redacted in ServiceConfig.toString()
+        assertThat(valid.services().get("inventory").toString())
+                .contains("defaultHeaderNames=[Accept, X-Api-Version]")
+                .doesNotContain("application/vnd.github+json")
+                .doesNotContain("2022-11-28");
+
+        // 2. default-headers rejects Accept-Encoding, Authorization, static auth header collision, and CRLF
+        for (Map<String, String> badHeaders : List.of(
+                Map.of("Accept-Encoding", "gzip"),
+                Map.of("Authorization", "Bearer nope"),
+                Map.of("X-Forwarded-For", "1.2.3.4"),
+                Map.of("X-Custom", "bad\r\nEvil: 1")
+        )) {
+            ApiLinkProperties bad = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
+                    inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(), 3000, 15000,
+                    inv.auth(), inv.expose(), badHeaders, null, null, null));
+            assertThatThrownBy(() -> validator(bad).validate())
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("default-headers");
+        }
+
+        // 3. Per-service merged effectiveRateLimit writePerHour < writePerMinute rejected
+        ApiLinkProperties badRateLimit = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
+                inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(), 3000, 15000,
+                inv.auth(), inv.expose(), Map.of(), null,
+                new ApiLinkProperties.ServiceRateLimitOverride(null, 50, null), // default writePerHour is 30 < 50!
+                null));
+        assertThatThrownBy(() -> validator(badRateLimit).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("effective per-instance-write-per-hour");
+
+        // 4. Per-service max-response-return-bytes out of bounds rejected
+        ApiLinkProperties badReturnBytes = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
+                inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(), 3000, 15000,
+                inv.auth(), inv.expose(), Map.of(), 65_536, null, null));
+        assertThatThrownBy(() -> validator(badReturnBytes).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("max-response-return-bytes");
+
+        // 5. Per-service invalid RE2J and blank extra-field-names rejected
+        ApiLinkProperties badPii = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
+                inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(), 3000, 15000,
+                inv.auth(), inv.expose(), Map.of(), null, null,
+                new ApiLinkProperties.ServicePiiRedactionOverride(List.of(" "), Map.of("bad", "[unclosed("))));
+        assertThatThrownBy(() -> validator(badPii).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("extra-field-names[0]")
+                .hasMessageContaining("not a valid RE2J pattern");
+
+        // 6. Duplicate ToolNameAlias selector/alias, '__' in alias, and >64-char full tool name rejected
+        ApiLinkProperties badAliases = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
+                inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(), 3000, 15000,
+                inv.auth(),
+                new ApiLinkProperties.ExposeConfig(
+                        List.of("a", "b"), List.of(), List.of(),
+                        List.of(
+                                new ApiLinkProperties.ToolNameAlias("a", "bad__name"),
+                                new ApiLinkProperties.ToolNameAlias("a", "a".repeat(60))
+                        ),
+                        Map.of()
+                )));
+        assertThatThrownBy(() -> validator(badAliases).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("must not contain '__'")
+                .hasMessageContaining("is duplicated")
+                .hasMessageContaining("exceeding 64 chars");
+
+        // 7. Response projections: both include+exclude, empty, trailing [], bare [], and depth > 16 rejected
+        ApiLinkProperties bothIncludeExclude = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
+                inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(), 3000, 15000,
+                inv.auth(),
+                new ApiLinkProperties.ExposeConfig(
+                        List.of("listOrders"), List.of(), List.of(), List.of(),
+                        Map.of("inventory__listOrders", new ApiLinkProperties.ResponseProjectionConfig(
+                                List.of("id"), List.of("secret")))
+                )));
+        assertThatThrownBy(() -> validator(bothIncludeExclude).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("must not specify both include-fields and exclude-fields");
+
+        ApiLinkProperties badPaths = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
+                inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(), 3000, 15000,
+                inv.auth(),
+                new ApiLinkProperties.ExposeConfig(
+                        List.of("listOrders"), List.of(), List.of(), List.of(),
+                        Map.of("inventory__listOrders", new ApiLinkProperties.ResponseProjectionConfig(
+                                List.of("items[]", "[]", "a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q"), List.of()))
+                )));
+        assertThatThrownBy(() -> validator(badPaths).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("items[]")
+                .hasMessageContaining("[]")
+                .hasMessageContaining("maximum projection depth of 16");
+    }
+
+    @Test
+    void bindsAllPhase3ServiceAndExposeConfigurationPropertiesViaSpringBootBinder() {
+        ApplicationContextRunner runner = new ApplicationContextRunner()
+                .withUserConfiguration(PropertiesBindingTestConfig.class)
+                .withPropertyValues(
+                        "apilink.schema-version=1",
+                        "apilink.security.mcp-bearer-tokens[0]=" + MCP_TOKEN,
+                        "apilink.security.admin-bearer-tokens[0]=" + ADMIN_TOKEN,
+                        "apilink.services.github.spec-path=classpath:specs/local-mock-commerce-oas30.yaml",
+                        "apilink.services.github.spec-sha256=" + VALID_SHA256,
+                        "apilink.services.github.base-url=https://api.github.com",
+                        "apilink.services.github.allowed-hosts[0]=api.github.com",
+                        "apilink.services.github.default-headers.Accept=application/vnd.github+json",
+                        "apilink.services.github.default-headers.X-GitHub-Api-Version=2022-11-28",
+                        "apilink.services.github.max-response-return-bytes=32768",
+                        "apilink.services.github.rate-limit.per-instance-read-per-minute=120",
+                        "apilink.services.github.rate-limit.per-instance-write-per-minute=10",
+                        "apilink.services.github.rate-limit.per-instance-write-per-hour=60",
+                        "apilink.services.github.pii-redaction.extra-field-names[0]=taxId",
+                        "apilink.services.github.pii-redaction.extra-custom-re2j-patterns.customerCode=CUST-[0-9]{8}",
+                        "apilink.services.github.auth.type=static-header",
+                        "apilink.services.github.auth.header-name=Authorization",
+                        "apilink.services.github.auth.header-prefix=Bearer ",
+                        "apilink.services.github.auth.value=ghp_dummy_token",
+                        "apilink.services.github.expose.operation-ids[0]=repos/get",
+                        "apilink.services.github.expose.tool-name-aliases[0].selector=repos/get",
+                        "apilink.services.github.expose.tool-name-aliases[0].alias=getRepo",
+                        "apilink.services.github.expose.response-projections.github__getRepo.include-fields[0]=id",
+                        "apilink.services.github.expose.response-projections.github__getRepo.include-fields[1]=items[].name"
+                );
+
+        runner.run(context -> {
+            assertThat(context).hasNotFailed();
+            ApiLinkProperties bound = context.getBean(ApiLinkProperties.class);
+            ApiLinkProperties.ServiceConfig gh = bound.services().get("github");
+            assertThat(gh).isNotNull();
+            assertThat(gh.defaultHeaders())
+                    .containsEntry("Accept", "application/vnd.github+json")
+                    .containsEntry("X-GitHub-Api-Version", "2022-11-28");
+            assertThat(gh.maxResponseReturnBytes()).isEqualTo(32_768);
+            assertThat(gh.rateLimit().perInstanceReadPerMinute()).isEqualTo(120);
+            assertThat(gh.rateLimit().perInstanceWritePerMinute()).isEqualTo(10);
+            assertThat(gh.rateLimit().perInstanceWritePerHour()).isEqualTo(60);
+            assertThat(gh.piiRedaction().extraFieldNames()).containsExactly("taxId");
+            assertThat(gh.piiRedaction().extraCustomRe2jPatterns()).containsEntry("customerCode", "CUST-[0-9]{8}");
+            assertThat(gh.expose().toolNameAliases())
+                    .containsExactly(new ApiLinkProperties.ToolNameAlias("repos/get", "getRepo"));
+            assertThat(gh.expose().responseProjections().get("github__getRepo").includeFields())
+                    .containsExactly("id", "items[].name");
+            assertThatCode(() -> validator(bound).validate()).doesNotThrowAnyException();
+        });
+    }
+
+    @Test
+    void validatesAllowedMcpOriginsFailClosed() {
+        ApiLinkProperties base = staticOnlyProperties();
+
+        // Valid HTTPS origins pass in prod/default profile
+        ApiLinkProperties validHttps = new ApiLinkProperties(
+                1,
+                new ApiLinkProperties.SecurityProperties(
+                        List.of(MCP_TOKEN), List.of(ADMIN_TOKEN), 65536,
+                        List.of("https://app.example.com", "https://studio.example.com:8443")),
+                base.oauth(), base.defaults(), base.services());
+        assertThatCode(() -> validator(validHttps).validate()).doesNotThrowAnyException();
+
+        // HTTP loopback origin allowed under local profile, rejected outside local profile
+        ApiLinkProperties localHttp = new ApiLinkProperties(
+                1,
+                new ApiLinkProperties.SecurityProperties(
+                        List.of(MCP_TOKEN), List.of(ADMIN_TOKEN), 65536,
+                        List.of("http://127.0.0.1:5173")),
+                base.oauth(), base.defaults(), base.services());
+        assertThatThrownBy(() -> validator(localHttp).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("allowed-mcp-origins[0]")
+                .hasMessageContaining("https");
+        MockEnvironment localEnv = new MockEnvironment();
+        localEnv.setActiveProfiles("local");
+        assertThatCode(() -> new ApiLinkConfigValidator(localHttp, localEnv).validate())
+                .doesNotThrowAnyException();
+
+        // Rejects *, null, blank, trailing slash, path, query, fragment, userinfo
+        for (String badOrigin : List.of(
+                "",
+                "   ",
+                "*",
+                "null",
+                "NULL",
+                "https://app.example.com/",
+                "https://app.example.com/path",
+                "https://app.example.com?a=1",
+                "https://app.example.com#frag",
+                "https://user:pass@app.example.com"
+        )) {
+            ApiLinkProperties bad = new ApiLinkProperties(
+                    1,
+                    new ApiLinkProperties.SecurityProperties(
+                            List.of(MCP_TOKEN), List.of(ADMIN_TOKEN), 65536, List.of(badOrigin)),
+                    base.oauth(), base.defaults(), base.services());
+            assertThatThrownBy(() -> validator(bad).validate())
+                    .as("Expected failure for origin: %s", badOrigin)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("allowed-mcp-origins[0]");
+        }
     }
 
     @Test

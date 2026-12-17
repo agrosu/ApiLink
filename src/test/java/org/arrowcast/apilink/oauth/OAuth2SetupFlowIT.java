@@ -1,6 +1,7 @@
 package org.arrowcast.apilink.oauth;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -72,7 +73,14 @@ import tools.jackson.databind.ObjectMapper;
                 "apilink.services.shop2.auth.client-secret=setup-shop2-secret",
                 "apilink.services.shop2.auth.client-auth-method=client_secret_post",
                 "apilink.services.shop2.auth.scopes[0]=orders.read",
-                "apilink.services.shop2.expose.operation-ids[0]=listOrders"
+                "apilink.services.shop2.expose.operation-ids[0]=listOrders",
+                "apilink.services.inventory.spec-path=classpath:specs/local-mock-commerce-oas30.yaml",
+                "apilink.services.inventory.spec-sha256=e1aaf788e85cc2f8d6ff5dc9e4441338c07ff3b7c5ab96a097e40bf397b723f8",
+                "apilink.services.inventory.allowed-hosts[0]=127.0.0.1",
+                "apilink.services.inventory.auth.type=static-header",
+                "apilink.services.inventory.auth.header-name=X-Inventory-Key",
+                "apilink.services.inventory.auth.value=inventory-static-secret-value",
+                "apilink.services.inventory.expose.operation-ids[0]=listOrders"
         }
 )
 class OAuth2SetupFlowIT {
@@ -106,6 +114,7 @@ class OAuth2SetupFlowIT {
         registry.add("apilink.services.shop2.base-url", () -> mockUpstream.baseUrl());
         registry.add("apilink.services.shop2.auth.authorize-url", () -> mockUpstream.authorizeUrl());
         registry.add("apilink.services.shop2.auth.token-url", () -> mockUpstream.tokenUrl());
+        registry.add("apilink.services.inventory.base-url", () -> mockUpstream.baseUrl());
     }
 
     @Autowired
@@ -521,6 +530,173 @@ class OAuth2SetupFlowIT {
         // /actuator/prometheus on main port 8080 must return 403 Forbidden
         mockMvc.perform(get("/actuator/prometheus"))
                 .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void inspectsServicesAndOAuthStatusLifecycleAndUnlinksIdempotently() throws Exception {
+        // 1. GET /admin/services requires admin token and returns sorted secret-free services
+        mockMvc.perform(get("/admin/services")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + MCP_TOKEN))
+                .andExpect(status().isUnauthorized());
+
+        MvcResult servicesRes = mockMvc.perform(get("/admin/services")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN)
+                        .header("X-Correlation-Id", "it-admin-services-1"))
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"))
+                .andExpect(header().string("X-Correlation-Id", "it-admin-services-1"))
+                .andReturn();
+        String servicesBody = servicesRes.getResponse().getContentAsString();
+        assertThat(servicesBody)
+                .doesNotContain("setup-shop-secret")
+                .doesNotContain("inventory-static-secret-value")
+                .doesNotContain("local-mock-commerce-oas30.yaml");
+        JsonNode servicesJson = objectMapper.readTree(servicesBody);
+        assertThat(servicesJson.get("oauthEnabled").booleanValue()).isTrue();
+        assertThat(servicesJson.get("services")).hasSize(3);
+        assertThat(servicesJson.get("services").get(0).get("serviceId").asString()).isEqualTo("inventory");
+        assertThat(servicesJson.get("services").get(1).get("serviceId").asString()).isEqualTo("shop");
+        assertThat(servicesJson.get("services").get(2).get("serviceId").asString()).isEqualTo("shop2");
+
+        // 2. Seed an orphaned DB row (no longer configured) — must be omitted from GET /admin/oauth/status
+        org.arrowcast.apilink.spi.TokenCipher.EncryptedPayload orphanEnc = tokenCipher.encrypt(
+                "v2", "orphan-access".getBytes(StandardCharsets.UTF_8),
+                AesGcmKeyRingTokenCipher.accessTokenAad("default", "orphan_svc"));
+        tokenVault.upsertInitialToken(new OAuthTokenRecord(
+                "default", "orphan_svc", OAuthTokenRecord.Status.ACTIVE, "v2",
+                orphanEnc.iv(), orphanEnc.ciphertext(), null, null,
+                "Bearer", "read", java.time.Instant.now().plusSeconds(3600), null, null, 0L,
+                java.time.Instant.now()));
+
+        // Initially shop and shop2 are UNLINKED; static-header 'inventory' and 'orphan_svc' are omitted
+        MvcResult initialStatus = mockMvc.perform(get("/admin/oauth/status")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN)
+                        .header("X-Correlation-Id", "it-oauth-status-1"))
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"))
+                .andExpect(header().string("X-Correlation-Id", "it-oauth-status-1"))
+                .andReturn();
+        JsonNode initialJson = objectMapper.readTree(initialStatus.getResponse().getContentAsString());
+        assertThat(initialJson.get("ownerId").asString()).isEqualTo("default");
+        assertThat(initialJson.get("activeKeyId").asString()).isEqualTo("v2");
+        assertThat(initialJson.get("services")).hasSize(2);
+        assertThat(initialJson.get("services").get(0).get("serviceId").asString()).isEqualTo("shop");
+        assertThat(initialJson.get("services").get(0).get("status").asString()).isEqualTo("UNLINKED");
+        assertThat(initialJson.get("services").get(1).get("serviceId").asString()).isEqualTo("shop2");
+        assertThat(initialJson.get("services").get(1).get("status").asString()).isEqualTo("UNLINKED");
+
+        // 3. Link shop via real browser OAuth flow -> ACTIVE with refresh token under active key v2
+        String launchPath = startFlow("shop");
+        MvcResult launch = mockMvc.perform(get(launchPath).with(req -> {
+                    req.setRemoteAddr("10.0.4.1");
+                    return req;
+                }))
+                .andExpect(status().isFound())
+                .andReturn();
+        Map<String, String> query = parseQuery(URI.create(launch.getResponse().getHeader(HttpHeaders.LOCATION)));
+        Cookie shopCookie = new Cookie(
+                OAuth2SetupController.BINDING_COOKIE_NAME,
+                extractCookieValue(launch.getResponse().getHeader(HttpHeaders.SET_COOKIE)));
+        mockMvc.perform(get("/oauth/shop/callback")
+                        .queryParam("code", "auth-code-status-test")
+                        .queryParam("state", query.get("state"))
+                        .cookie(shopCookie)
+                        .with(req -> {
+                            req.setRemoteAddr("10.0.4.1");
+                            return req;
+                        }))
+                .andExpect(status().isOk());
+
+        // Seed shop2 under old key v1 without refresh token -> needsKeyRotation=true, hasRefreshToken=false
+        org.arrowcast.apilink.spi.TokenCipher.EncryptedPayload shop2Enc = tokenCipher.encrypt(
+                "v1", "shop2-legacy-access".getBytes(StandardCharsets.UTF_8),
+                AesGcmKeyRingTokenCipher.accessTokenAad("default", "shop2"));
+        tokenVault.upsertInitialToken(new OAuthTokenRecord(
+                "default", "shop2", OAuthTokenRecord.Status.ACTIVE, "v1",
+                shop2Enc.iv(), shop2Enc.ciphertext(), null, null,
+                "Bearer", "orders.read", java.time.Instant.now().plusSeconds(3600), null, null, 0L,
+                java.time.Instant.now()));
+
+        MvcResult linkedStatus = mockMvc.perform(get("/admin/oauth/status")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode linkedJson = objectMapper.readTree(linkedStatus.getResponse().getContentAsString());
+        JsonNode shopStatus = linkedJson.get("services").get(0);
+        assertThat(shopStatus.get("serviceId").asString()).isEqualTo("shop");
+        assertThat(shopStatus.get("status").asString()).isEqualTo("ACTIVE");
+        assertThat(shopStatus.get("keyId").asString()).isEqualTo("v2");
+        assertThat(shopStatus.get("needsKeyRotation").booleanValue()).isFalse();
+        assertThat(shopStatus.get("hasRefreshToken").booleanValue()).isTrue();
+        assertThat(shopStatus.get("version").longValue()).isZero();
+
+        JsonNode shop2Status = linkedJson.get("services").get(1);
+        assertThat(shop2Status.get("serviceId").asString()).isEqualTo("shop2");
+        assertThat(shop2Status.get("status").asString()).isEqualTo("ACTIVE");
+        assertThat(shop2Status.get("keyId").asString()).isEqualTo("v1");
+        assertThat(shop2Status.get("needsKeyRotation").booleanValue()).isTrue();
+        assertThat(shop2Status.get("hasRefreshToken").booleanValue()).isFalse();
+
+        // 4. Start an additional pending flow for shop, then DELETE /admin/oauth/shop
+        startFlow("shop");
+        MvcResult firstDelete = mockMvc.perform(delete("/admin/oauth/shop")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN)
+                        .header("X-Correlation-Id", "it-oauth-unlink-1"))
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"))
+                .andExpect(header().string("X-Correlation-Id", "it-oauth-unlink-1"))
+                .andReturn();
+        JsonNode firstDeleteJson = objectMapper.readTree(firstDelete.getResponse().getContentAsString());
+        assertThat(firstDeleteJson.get("serviceId").asString()).isEqualTo("shop");
+        assertThat(firstDeleteJson.get("ownerId").asString()).isEqualTo("default");
+        assertThat(firstDeleteJson.get("unlinked").booleanValue()).isTrue();
+        assertThat(firstDeleteJson.get("tokensDeleted").intValue()).isEqualTo(1);
+        assertThat(firstDeleteJson.get("pendingFlowsDeleted").intValue()).isEqualTo(1);
+        assertThat(firstDeleteJson.get("upstreamRevoked").booleanValue()).isFalse();
+
+        // Repeat DELETE is idempotent
+        MvcResult repeatDelete = mockMvc.perform(delete("/admin/oauth/shop")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode repeatDeleteJson = objectMapper.readTree(repeatDelete.getResponse().getContentAsString());
+        assertThat(repeatDeleteJson.get("unlinked").booleanValue()).isFalse();
+        assertThat(repeatDeleteJson.get("tokensDeleted").intValue()).isZero();
+        assertThat(repeatDeleteJson.get("pendingFlowsDeleted").intValue()).isZero();
+        assertThat(repeatDeleteJson.get("upstreamRevoked").booleanValue()).isFalse();
+
+        // Unknown service -> 404; static-header service -> 400
+        mockMvc.perform(delete("/admin/oauth/unknown-svc")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
+                .andExpect(status().isNotFound())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+        mockMvc.perform(delete("/admin/oauth/inventory")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
+                .andExpect(status().isBadRequest())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+
+        // 5. Status shows shop is UNLINKED again, and MCP tool call fails closed with REAUTH_REQUIRED
+        MvcResult afterDeleteStatus = mockMvc.perform(get("/admin/oauth/status")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode afterDeleteJson = objectMapper.readTree(afterDeleteStatus.getResponse().getContentAsString());
+        assertThat(afterDeleteJson.get("services").get(0).get("serviceId").asString()).isEqualTo("shop");
+        assertThat(afterDeleteJson.get("services").get(0).get("status").asString()).isEqualTo("UNLINKED");
+
+        MvcResult mcpAfterUnlink = mockMvc.perform(post("/mcp")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + MCP_TOKEN)
+                        .header(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE + ", " + MediaType.TEXT_EVENT_STREAM_VALUE)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"jsonrpc":"2.0","id":"after-unlink-1","method":"tools/call","params":{"name":"shop__listOrders","arguments":{}}}
+                                """))
+                .andExpect(status().isOk())
+                .andReturn();
+        assertThat(mcpAfterUnlink.getResponse().getContentAsString()).contains("REAUTH_REQUIRED");
     }
 
     private String startFlow(String serviceId) throws Exception {

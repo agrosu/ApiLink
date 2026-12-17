@@ -78,7 +78,16 @@ import static org.assertj.core.api.Assertions.assertThat;
                 "apilink.services.inventory.auth.header-name=X-Inventory-Key",
                 "apilink.services.inventory.auth.header-prefix=",
                 "apilink.services.inventory.auth.value=static-inventory-secret-key",
-                "apilink.services.inventory.expose.operation-ids[0]=listOrders"
+                "apilink.services.inventory.expose.operation-ids[0]=listOrders",
+                "apilink.services.billing.spec-path=classpath:specs/local-mock-commerce-oas30.yaml",
+                "apilink.services.billing.spec-sha256=e1aaf788e85cc2f8d6ff5dc9e4441338c07ff3b7c5ab96a097e40bf397b723f8",
+                "apilink.services.billing.allowed-hosts[0]=127.0.0.1",
+                "apilink.services.billing.auth.type=oauth2-client-credentials",
+                "apilink.services.billing.auth.client-id=e2e-billing-client",
+                "apilink.services.billing.auth.client-secret=e2e-billing-secret",
+                "apilink.services.billing.auth.client-auth-method=client_secret_basic",
+                "apilink.services.billing.auth.scopes[0]=orders.read",
+                "apilink.services.billing.expose.operation-ids[0]=listOrders"
         }
 )
 class McpEndToEndIT {
@@ -110,6 +119,8 @@ class McpEndToEndIT {
         registry.add("apilink.services.shop.auth.authorize-url", () -> mockUpstream.authorizeUrl());
         registry.add("apilink.services.shop.auth.token-url", () -> mockUpstream.tokenUrl());
         registry.add("apilink.services.inventory.base-url", () -> mockUpstream.baseUrl());
+        registry.add("apilink.services.billing.base-url", () -> mockUpstream.baseUrl());
+        registry.add("apilink.services.billing.auth.token-url", () -> mockUpstream.tokenUrl());
     }
 
     @LocalServerPort
@@ -162,6 +173,7 @@ class McpEndToEndIT {
                 .contains("shop__getOrder")
                 .contains("shop__createOrderNote")
                 .contains("inventory__listOrders")
+                .contains("billing__listOrders")
                 .doesNotContain("shop__deleteOrder")
                 .doesNotContain("shop__updatePrice");
     }
@@ -198,10 +210,71 @@ class McpEndToEndIT {
         assertThat(disallowedOrigin.getStatusCode().value()).isEqualTo(403);
         assertThat(authRejectedCount("DISALLOWED_MCP_ORIGIN", "403")).isEqualTo(originBefore + 1.0);
 
-        // 3. Allowed Origin permitted with 200
+        // 3. Allowed Origin permitted with 200 and Access-Control-Allow-Origin
         ResponseEntity<String> allowedOrigin = postMcpRaw(MCP_TOKEN, "https://allowed.client.test",
                 "{\"jsonrpc\":\"2.0\",\"id\":\"o2\",\"method\":\"tools/list\",\"params\":{}}");
         assertThat(allowedOrigin.getStatusCode().value()).isEqualTo(200);
+        assertThat(allowedOrigin.getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN))
+                .isEqualTo("https://allowed.client.test");
+        assertThat(allowedOrigin.getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_EXPOSE_HEADERS))
+                .isEqualTo("X-Correlation-Id");
+
+        // 3b. Allowlisted Origin on invalid token (401) still carries Access-Control-Allow-Origin so browser can read error
+        ResponseEntity<String> allowedOrigin401 = postMcpRaw("wrong-token", "https://allowed.client.test",
+                "{\"jsonrpc\":\"2.0\",\"id\":\"o3\",\"method\":\"tools/list\",\"params\":{}}");
+        assertThat(allowedOrigin401.getStatusCode().value()).isEqualTo(401);
+        assertThat(allowedOrigin401.getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN))
+                .isEqualTo("https://allowed.client.test");
+
+        // 3c. Unauthenticated OPTIONS /mcp preflight for allowlisted Origin returns 204 with exact CORS headers
+        ResponseEntity<String> preflightOk = mcpClient.options()
+                .uri("/mcp")
+                .header(HttpHeaders.ORIGIN, "https://allowed.client.test")
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS, "Authorization, Content-Type, Accept, Mcp-Protocol-Version")
+                .exchange((req, res) -> ResponseEntity.status(res.getStatusCode().value())
+                        .headers(res.getHeaders()).body(""));
+        assertThat(preflightOk.getStatusCode().value()).isEqualTo(204);
+        assertThat(preflightOk.getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN))
+                .isEqualTo("https://allowed.client.test");
+        assertThat(preflightOk.getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_METHODS))
+                .isEqualTo("POST, OPTIONS");
+        assertThat(preflightOk.getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS)).isNull();
+
+        // 3d. Disallowed preflight method and header return 403 + increment bounded auth rejection metrics
+        double badMethodBefore = authRejectedCount("DISALLOWED_CORS_METHOD", "403");
+        ResponseEntity<String> preflightBadMethod = mcpClient.options()
+                .uri("/mcp")
+                .header(HttpHeaders.ORIGIN, "https://allowed.client.test")
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "DELETE")
+                .exchange((req, res) -> ResponseEntity.status(res.getStatusCode().value())
+                        .headers(res.getHeaders())
+                        .body(new String(res.getBody().readAllBytes(), StandardCharsets.UTF_8)));
+        assertThat(preflightBadMethod.getStatusCode().value()).isEqualTo(403);
+        assertThat(authRejectedCount("DISALLOWED_CORS_METHOD", "403")).isEqualTo(badMethodBefore + 1.0);
+
+        double badHeaderBefore = authRejectedCount("DISALLOWED_CORS_HEADER", "403");
+        ResponseEntity<String> preflightBadHeader = mcpClient.options()
+                .uri("/mcp")
+                .header(HttpHeaders.ORIGIN, "https://allowed.client.test")
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS, "X-Forbidden-Header")
+                .exchange((req, res) -> ResponseEntity.status(res.getStatusCode().value())
+                        .headers(res.getHeaders())
+                        .body(new String(res.getBody().readAllBytes(), StandardCharsets.UTF_8)));
+        assertThat(preflightBadHeader.getStatusCode().value()).isEqualTo(403);
+        assertThat(authRejectedCount("DISALLOWED_CORS_HEADER", "403")).isEqualTo(badHeaderBefore + 1.0);
+
+        // 3e. /admin/services never emits CORS headers even with an allowlisted MCP Origin
+        ResponseEntity<String> adminWithOrigin = mcpClient.get()
+                .uri("/admin/services")
+                .header(HttpHeaders.ORIGIN, "https://allowed.client.test")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN)
+                .exchange((req, res) -> ResponseEntity.status(res.getStatusCode().value())
+                        .headers(res.getHeaders())
+                        .body(new String(res.getBody().readAllBytes(), StandardCharsets.UTF_8)));
+        assertThat(adminWithOrigin.getStatusCode().value()).isEqualTo(200);
+        assertThat(adminWithOrigin.getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN)).isNull();
 
         // 4. Oversized > 64 KiB request rejected with 413
         String oversizedBody = "{\"jsonrpc\":\"2.0\",\"id\":\"big\",\"method\":\"tools/list\",\"params\":{\"pad\":\""
@@ -331,6 +404,29 @@ class McpEndToEndIT {
                 .contains("[REDACTED]")
                 .doesNotContain("<html>")
                 .doesNotContain("alice@example.com");
+    }
+
+    @Test
+    void executesClientCredentialsReadToolWithCachingAnd401RetryOnce() {
+        // First call mints a client-credentials access token (zero DB row in oauth_tokens)
+        JsonNode first = callTool("billing__listOrders", Map.of());
+        assertThat(first.path("isError").booleanValue()).isFalse();
+        assertThat(extractToolText(first)).contains("ord-1001").contains("[REDACTED]").doesNotContain("alice@example.com");
+        int tokenCallsAfterFirst = mockUpstream.clientCredentialsCalls();
+        assertThat(tokenCallsAfterFirst).isEqualTo(1);
+        assertThat(mockUpstream.lastAuthHeader()).isEqualTo("Bearer cc-access-1");
+
+        // Second call reuses cached access token without calling /oauth/token again
+        JsonNode second = callTool("billing__listOrders", Map.of());
+        assertThat(second.path("isError").booleanValue()).isFalse();
+        assertThat(mockUpstream.clientCredentialsCalls()).isEqualTo(tokenCallsAfterFirst);
+
+        // Upstream 401 triggers READ-only force-refresh and retries once with a fresh token
+        mockUpstream.setFailNextOpenApiWith401(true);
+        JsonNode recovered = callTool("billing__listOrders", Map.of());
+        assertThat(recovered.path("isError").booleanValue()).isFalse();
+        assertThat(mockUpstream.clientCredentialsCalls()).isEqualTo(tokenCallsAfterFirst + 1);
+        assertThat(mockUpstream.lastAuthHeader()).isEqualTo("Bearer cc-access-2");
     }
 
     private void seedActiveShopToken(String accessToken) {

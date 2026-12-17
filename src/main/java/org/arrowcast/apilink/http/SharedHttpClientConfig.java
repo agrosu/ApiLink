@@ -150,7 +150,8 @@ public class SharedHttpClientConfig {
             openApiClients.put(serviceId, createRestClient(
                     openApiHttpClient, interceptor, openApiConnectMs, openApiReadMs));
 
-            if (service.auth() != null && service.auth().isOAuth2AuthorizationCode()) {
+            if (service.auth() != null
+                    && (service.auth().isOAuth2AuthorizationCode() || service.auth().isOAuth2ClientCredentials())) {
                 oauthClients.put(serviceId, createRestClient(
                         oauthHttpClient, interceptor, OAUTH_CONNECT_TIMEOUT_MS, OAUTH_READ_TIMEOUT_MS));
             }

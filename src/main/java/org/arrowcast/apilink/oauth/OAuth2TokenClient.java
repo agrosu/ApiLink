@@ -1,6 +1,5 @@
 package org.arrowcast.apilink.oauth;
 
-import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -9,8 +8,10 @@ import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -18,7 +19,6 @@ import org.arrowcast.apilink.config.ApiLinkProperties;
 import org.arrowcast.apilink.http.BoundedStreamReader;
 import org.arrowcast.apilink.http.SharedHttpClientConfig;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
@@ -29,17 +29,21 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * Conditional RFC 6749 OAuth 2.0 token endpoint client supporting authorization-code
- * exchanges and refresh-token grants over the dedicated OAuth Apache HttpClient 5 pool.
+ * Always-on RFC 6749 OAuth 2.0 token endpoint client supporting authorization-code
+ * exchanges, refresh-token grants, and client-credentials grants over the dedicated
+ * OAuth Apache HttpClient 5 pool (zero database dependencies).
  */
 @Component
-@ConditionalOnProperty(prefix = "apilink.oauth", name = "enabled", havingValue = "true")
 public class OAuth2TokenClient {
 
     public static final int MAX_TOKEN_RESPONSE_BYTES = 262_144;
     public static final long DEFAULT_EXPIRES_IN_SECONDS = 3_600L;
     public static final long MAX_EXPIRES_IN_SECONDS = 315_360_000L; // 10 years
     public static final long DEFAULT_RETRY_AFTER_SECONDS = 60L;
+    public static final long MAX_RETRY_AFTER_SECONDS = 3_600L;
+
+    private static final long MIN_EPOCH_SECONDS = 1_000_000_000L;
+    private static final long MAX_EPOCH_SECONDS = 9_999_999_999L;
 
     private static final Pattern TOKEN_TYPE_PATTERN = Pattern.compile("^[!#$%&'*+\\-.^_`|~0-9a-zA-Z]{1,32}$");
 
@@ -48,9 +52,16 @@ public class OAuth2TokenClient {
             "invalid_client",
             "unauthorized_client"
     );
+    private static final Set<String> PERMANENT_CLIENT_CONFIG_ERRORS = Set.of(
+            "invalid_client",
+            "unauthorized_client",
+            "invalid_scope",
+            "unsupported_grant_type",
+            "invalid_request"
+    );
     private static final Set<String> RESERVED_FORM_KEYS = Set.of(
             "grant_type", "code", "redirect_uri", "code_verifier",
-            "refresh_token", "client_id", "client_secret"
+            "refresh_token", "client_id", "client_secret", "scope"
     );
 
     private final ApiLinkProperties properties;
@@ -108,6 +119,21 @@ public class OAuth2TokenClient {
         return executeTokenRequest(serviceId, auth, form);
     }
 
+    public TokenResponse requestClientCredentialsToken(String serviceId) {
+        ApiLinkProperties.AuthConfig auth = requireClientCredentialsAuthConfig(serviceId);
+        String method = auth.effectiveClientAuthMethod();
+        if (!"client_secret_basic".equals(method) && !"client_secret_post".equals(method)) {
+            throw new IllegalStateException(
+                    "Unsupported OAuth client_auth_method for oauth2-client-credentials: " + method);
+        }
+        MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
+        form.add("grant_type", "client_credentials");
+        if (!auth.scopes().isEmpty()) {
+            form.add("scope", String.join(auth.effectiveScopeDelimiter(), auth.scopes()));
+        }
+        return executeTokenRequest(serviceId, auth, form);
+    }
+
     private TokenResponse executeTokenRequest(
             String serviceId,
             ApiLinkProperties.AuthConfig auth,
@@ -131,7 +157,9 @@ public class OAuth2TokenClient {
         }
 
         for (Map.Entry<String, String> extra : auth.extraTokenParams().entrySet()) {
-            if (extra.getKey() != null && !RESERVED_FORM_KEYS.contains(extra.getKey()) && extra.getValue() != null) {
+            if (extra.getKey() != null
+                    && !RESERVED_FORM_KEYS.contains(extra.getKey().toLowerCase(Locale.ROOT))
+                    && extra.getValue() != null) {
                 form.add(extra.getKey(), extra.getValue());
             }
         }
@@ -152,9 +180,13 @@ public class OAuth2TokenClient {
                     .exchange((req, res) -> {
                         int status = res.getStatusCode().value();
                         String retryAfter = res.getHeaders().getFirst(HttpHeaders.RETRY_AFTER);
+                        String rateLimitReset = firstNonBlank(
+                                res.getHeaders().getFirst("X-Rate-Limit-Reset"),
+                                res.getHeaders().getFirst("X-RateLimit-Reset")
+                        );
                         byte[] bodyBytes = boundedStreamReader.read(
                                 res.getBody(), res.getHeaders().getContentLength(), MAX_TOKEN_RESPONSE_BYTES);
-                        return new RawTokenHttpResponse(status, retryAfter, bodyBytes);
+                        return new RawTokenHttpResponse(status, retryAfter, rateLimitReset, bodyBytes);
                     });
         } catch (RuntimeException ex) {
             throw TokenExchangeException.transientFailure("token_endpoint_io_error", ex);
@@ -165,7 +197,8 @@ public class OAuth2TokenClient {
         }
 
         if (rawResponse.status() == 429) {
-            long retryAfter = parseRetryAfterSeconds(rawResponse.retryAfterHeader(), clock);
+            long retryAfter = resolveRetryAfterSeconds(
+                    rawResponse.retryAfterHeader(), rawResponse.rateLimitResetHeader(), clock);
             throw TokenExchangeException.rateLimited(retryAfter);
         }
 
@@ -179,6 +212,9 @@ public class OAuth2TokenClient {
             String errorCode = extractBoundedErrorCode(json, "upstream_http_" + rawResponse.status());
             if (PERMANENT_REAUTH_ERRORS.contains(errorCode)) {
                 throw TokenExchangeException.permanentReauth(errorCode);
+            }
+            if (PERMANENT_CLIENT_CONFIG_ERRORS.contains(errorCode)) {
+                throw TokenExchangeException.permanentClientConfig(errorCode);
             }
             throw TokenExchangeException.transientFailure(errorCode, null);
         }
@@ -246,7 +282,17 @@ public class OAuth2TokenClient {
     private ApiLinkProperties.AuthConfig requireOAuthAuthConfig(String serviceId) {
         ApiLinkProperties.ServiceConfig service = properties.services().get(serviceId);
         if (service == null || service.auth() == null || !service.auth().isOAuth2AuthorizationCode()) {
-            throw new IllegalArgumentException("Service '" + serviceId + "' is not configured for OAuth 2.0");
+            throw new IllegalArgumentException(
+                    "Service '" + serviceId + "' is not configured for oauth2-authorization-code");
+        }
+        return service.auth();
+    }
+
+    private ApiLinkProperties.AuthConfig requireClientCredentialsAuthConfig(String serviceId) {
+        ApiLinkProperties.ServiceConfig service = properties.services().get(serviceId);
+        if (service == null || service.auth() == null || !service.auth().isOAuth2ClientCredentials()) {
+            throw new IllegalArgumentException(
+                    "Service '" + serviceId + "' is not configured for oauth2-client-credentials");
         }
         return service.auth();
     }
@@ -300,26 +346,83 @@ public class OAuth2TokenClient {
     }
 
     public static long parseRetryAfterSeconds(String headerValue, Clock clock) {
+        return tryParseRetryAfterSeconds(headerValue, clock).orElse(DEFAULT_RETRY_AFTER_SECONDS);
+    }
+
+    public static OptionalLong tryParseRetryAfterSeconds(String headerValue, Clock clock) {
         if (headerValue == null || headerValue.isBlank()) {
-            return DEFAULT_RETRY_AFTER_SECONDS;
+            return OptionalLong.empty();
         }
         String trimmed = headerValue.trim();
         try {
             long seconds = Long.parseLong(trimmed);
-            return Math.max(1L, seconds);
+            return OptionalLong.of(clampRetryAfter(seconds));
         } catch (NumberFormatException ignored) {
             // Try HTTP-date format
         }
         try {
             Instant target = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
             long seconds = Duration.between(clock.instant(), target).getSeconds();
-            return Math.max(1L, seconds);
+            return OptionalLong.of(clampRetryAfter(seconds));
         } catch (RuntimeException ignored) {
-            return DEFAULT_RETRY_AFTER_SECONDS;
+            return OptionalLong.empty();
         }
     }
 
-    private record RawTokenHttpResponse(int status, String retryAfterHeader, byte[] bodyBytes) {
+    public static OptionalLong tryParseEpochResetSeconds(String headerValue, Clock clock) {
+        if (headerValue == null || headerValue.isBlank()) {
+            return OptionalLong.empty();
+        }
+        String trimmed = headerValue.trim();
+        long epochSeconds;
+        try {
+            epochSeconds = Long.parseLong(trimmed);
+        } catch (NumberFormatException ex) {
+            return OptionalLong.empty();
+        }
+        if (epochSeconds < MIN_EPOCH_SECONDS || epochSeconds > MAX_EPOCH_SECONDS) {
+            return OptionalLong.empty();
+        }
+        long delta = epochSeconds - clock.instant().getEpochSecond();
+        return OptionalLong.of(clampRetryAfter(delta));
+    }
+
+    public static long resolveRetryAfterSeconds(
+            String retryAfterHeader,
+            String rateLimitResetHeader,
+            Clock clock
+    ) {
+        OptionalLong fromRetryAfter = tryParseRetryAfterSeconds(retryAfterHeader, clock);
+        if (fromRetryAfter.isPresent()) {
+            return fromRetryAfter.getAsLong();
+        }
+        OptionalLong fromEpochReset = tryParseEpochResetSeconds(rateLimitResetHeader, clock);
+        if (fromEpochReset.isPresent()) {
+            return fromEpochReset.getAsLong();
+        }
+        return DEFAULT_RETRY_AFTER_SECONDS;
+    }
+
+    private static long clampRetryAfter(long seconds) {
+        if (seconds < 1L) {
+            return 1L;
+        }
+        return Math.min(seconds, MAX_RETRY_AFTER_SECONDS);
+    }
+
+    private static String firstNonBlank(String primary, String fallback) {
+        if (primary != null && !primary.isBlank()) {
+            return primary;
+        }
+        return (fallback != null && !fallback.isBlank()) ? fallback : null;
+    }
+
+    private record RawTokenHttpResponse(
+            int status,
+            String retryAfterHeader,
+            String rateLimitResetHeader,
+            byte[] bodyBytes
+    ) {
     }
 
     public record TokenResponse(
@@ -343,12 +446,14 @@ public class OAuth2TokenClient {
 
         private final String errorCode;
         private final boolean permanentReauthRequired;
+        private final boolean permanentClientConfigError;
         private final boolean rateLimited;
         private final long retryAfterSeconds;
 
         private TokenExchangeException(
                 String errorCode,
                 boolean permanentReauthRequired,
+                boolean permanentClientConfigError,
                 boolean rateLimited,
                 long retryAfterSeconds,
                 Throwable cause
@@ -356,20 +461,33 @@ public class OAuth2TokenClient {
             super("OAuth token exchange failed: " + errorCode, cause);
             this.errorCode = errorCode;
             this.permanentReauthRequired = permanentReauthRequired;
+            this.permanentClientConfigError = permanentClientConfigError;
             this.rateLimited = rateLimited;
             this.retryAfterSeconds = retryAfterSeconds;
         }
 
         public static TokenExchangeException permanentReauth(String errorCode) {
-            return new TokenExchangeException(errorCode, true, false, 0L, null);
+            return new TokenExchangeException(
+                    errorCode,
+                    true,
+                    PERMANENT_CLIENT_CONFIG_ERRORS.contains(errorCode),
+                    false,
+                    0L,
+                    null
+            );
+        }
+
+        public static TokenExchangeException permanentClientConfig(String errorCode) {
+            return new TokenExchangeException(errorCode, false, true, false, 0L, null);
         }
 
         public static TokenExchangeException rateLimited(long retryAfterSeconds) {
-            return new TokenExchangeException("upstream_429", false, true, Math.max(1L, retryAfterSeconds), null);
+            return new TokenExchangeException(
+                    "upstream_429", false, false, true, Math.max(1L, retryAfterSeconds), null);
         }
 
         public static TokenExchangeException transientFailure(String errorCode, Throwable cause) {
-            return new TokenExchangeException(errorCode, false, false, 0L, cause);
+            return new TokenExchangeException(errorCode, false, false, false, 0L, cause);
         }
 
         public String errorCode() {
@@ -378,6 +496,10 @@ public class OAuth2TokenClient {
 
         public boolean isPermanentReauthRequired() {
             return permanentReauthRequired;
+        }
+
+        public boolean isPermanentClientConfigError() {
+            return permanentClientConfigError;
         }
 
         public boolean isRateLimited() {

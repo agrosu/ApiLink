@@ -95,7 +95,25 @@ class PiiRedactorAndTruncatorTest {
         envelope.put("oversizedSibling", "z".repeat(400));
         ObjectNode nestedMeta = objectMapper.createObjectNode();
         nestedMeta.put("region", "us-east");
-        envelope.set("nestedMeta", nestedMeta);
+        nestedMeta.put("next_token", "nxt_abc_123");
+        nestedMeta.put("previous_token", "prev_xyz_987");
+        nestedMeta.put("result_count", 60);
+        nestedMeta.put("contactEmail", "meta@example.com");
+        ObjectNode depth2Page = objectMapper.createObjectNode();
+        depth2Page.put("pagination_token", "pg_2");
+        ObjectNode depth3Ignored = objectMapper.createObjectNode();
+        depth3Ignored.put("tooDeep", "drop-me");
+        depth2Page.set("depth3", depth3Ignored);
+        nestedMeta.set("page", depth2Page);
+        envelope.set("meta", nestedMeta);
+
+        ObjectNode includesWithArrayOnly = objectMapper.createObjectNode();
+        ArrayNode usersArr = objectMapper.createArrayNode();
+        usersArr.add("u1");
+        includesWithArrayOnly.set("users", usersArr);
+        envelope.set("includes", includesWithArrayOnly);
+
+        envelope.set("emptyObject", objectMapper.createObjectNode());
 
         int maxReturnBytes = 16_384;
         JsonTruncator.TruncationOutcome outcome = truncator.truncate(envelope, maxReturnBytes);
@@ -104,6 +122,7 @@ class PiiRedactorAndTruncatorTest {
         assertThat(outcome.node().get("data").isArray()).isTrue();
         assertThat(outcome.node().get("data").size()).isEqualTo(outcome.returnedCount());
         assertThat(outcome.node().get("sourceField").asString()).isEqualTo("items");
+        assertThat(outcome.node().get("paginationNotice").asString()).isEqualTo(JsonTruncator.PAGINATION_NOTICE);
 
         JsonNode preservedBeforeRedaction = outcome.node().get("preservedFields");
         assertThat(preservedBeforeRedaction).isNotNull();
@@ -111,23 +130,38 @@ class PiiRedactorAndTruncatorTest {
         assertThat(preservedBeforeRedaction.get("nextPageToken").asString()).isEqualTo("tok_page_2");
         assertThat(preservedBeforeRedaction.get("hasMore").booleanValue()).isTrue();
         assertThat(preservedBeforeRedaction.get("totalCount").intValue()).isEqualTo(60);
-        // Oversized strings (>256 chars) and nested objects must be dropped
+        // Oversized strings (>256 chars), array-only nested objects, empty objects, and depth-3 objects must be dropped
         assertThat(preservedBeforeRedaction.has("oversizedSibling")).isFalse();
-        assertThat(preservedBeforeRedaction.has("nestedMeta")).isFalse();
+        assertThat(preservedBeforeRedaction.has("includes")).isFalse();
+        assertThat(preservedBeforeRedaction.has("emptyObject")).isFalse();
+        // Depth-1 and depth-2 scalar-leaf pagination objects preserved hierarchically
+        JsonNode preservedMeta = preservedBeforeRedaction.get("meta");
+        assertThat(preservedMeta).isNotNull();
+        assertThat(preservedMeta.get("region").asString()).isEqualTo("us-east");
+        assertThat(preservedMeta.get("next_token").asString()).isEqualTo("nxt_abc_123");
+        assertThat(preservedMeta.get("previous_token").asString()).isEqualTo("prev_xyz_987");
+        assertThat(preservedMeta.get("result_count").intValue()).isEqualTo(60);
+        assertThat(preservedMeta.get("page").get("pagination_token").asString()).isEqualTo("pg_2");
+        assertThat(preservedMeta.get("page").has("depth3")).isFalse();
 
-        // Redact after truncation and verify PII inside preservedFields is redacted while pagination tokens survive
+        // Redact after truncation and verify PII inside both top-level and nested preservedFields is redacted while pagination tokens survive
         PiiRedactor.RedactionResult redacted = redactor.redact(outcome.node());
         String finalJson = truncator.enforceFinalBudget(redacted.node(), outcome.truncated(), maxReturnBytes);
         assertThat(finalJson.getBytes(StandardCharsets.UTF_8).length).isLessThanOrEqualTo(maxReturnBytes);
 
         JsonNode parsedFinal = objectMapper.readTree(finalJson);
         assertThat(parsedFinal.get("sourceField").asString()).isEqualTo("items");
+        assertThat(parsedFinal.get("paginationNotice").asString()).isEqualTo(JsonTruncator.PAGINATION_NOTICE);
         JsonNode preservedFinal = parsedFinal.get("preservedFields");
         assertThat(preservedFinal.get("nextCursor").asString()).isEqualTo("cur_page_2");
         assertThat(preservedFinal.get("nextPageToken").asString()).isEqualTo("tok_page_2");
         assertThat(preservedFinal.get("hasMore").booleanValue()).isTrue();
         assertThat(preservedFinal.get("ownerEmail").asString()).isEqualTo("[REDACTED]");
-        assertThat(finalJson).doesNotContain("alice@example.com");
+        assertThat(preservedFinal.get("meta").get("next_token").asString()).isEqualTo("nxt_abc_123");
+        assertThat(preservedFinal.get("meta").get("previous_token").asString()).isEqualTo("prev_xyz_987");
+        assertThat(preservedFinal.get("meta").get("page").get("pagination_token").asString()).isEqualTo("pg_2");
+        assertThat(preservedFinal.get("meta").get("contactEmail").asString()).isEqualTo("[REDACTED]");
+        assertThat(finalJson).doesNotContain("alice@example.com").doesNotContain("meta@example.com");
     }
 
     @Test
@@ -221,6 +255,9 @@ class PiiRedactorAndTruncatorTest {
         // Non-PII pagination & metadata fields that should NOT be redacted by name
         root.put("nextPageToken", "cursor_abc123");
         root.put("next_page_token", "cursor_snake_456");
+        root.put("next_token", "tok_next_1");
+        root.put("previous_token", "tok_prev_0");
+        root.put("pagination_token", "tok_page_9");
         root.put("pageToken", "page_2");
         root.put("continuationToken", "cont_789");
         root.put("cursorToken", "cur_xyz");
@@ -262,6 +299,9 @@ class PiiRedactorAndTruncatorTest {
 
         // Excluded / non-segment fields preserved
         assertThat(out.get("next_page_token").asString()).isEqualTo("cursor_snake_456");
+        assertThat(out.get("next_token").asString()).isEqualTo("tok_next_1");
+        assertThat(out.get("previous_token").asString()).isEqualTo("tok_prev_0");
+        assertThat(out.get("pagination_token").asString()).isEqualTo("tok_page_9");
         assertThat(out.get("pageToken").asString()).isEqualTo("page_2");
         assertThat(out.get("continuationToken").asString()).isEqualTo("cont_789");
         assertThat(out.get("cursorToken").asString()).isEqualTo("cur_xyz");
@@ -684,5 +724,113 @@ class PiiRedactorAndTruncatorTest {
         // Advance custom TimeMeter beyond 2-hour expireAfterAccess window
         fakeTimeNanos.addAndGet(Bucket4jRateLimiter.BUCKET_EXPIRE_AFTER_ACCESS.plusMinutes(5).toNanos());
         assertThat(timedLimiter.estimatedReadBucketCount()).isZero();
+    }
+
+    @Test
+    void enforcesPerServiceRateLimitsMaxReturnBytesAndAdditivePiiRedactionAcross2xxAndErrorBodies() {
+        ApiLinkProperties.AuthConfig auth = new ApiLinkProperties.AuthConfig(
+                "static-header", null, null, null, null, null, null, null, null, null, null, null,
+                "Authorization", "Bearer ", "tok");
+        ApiLinkProperties.ExposeConfig expose = new ApiLinkProperties.ExposeConfig(List.of("ack"), List.of(), List.of());
+
+        ApiLinkProperties.ServiceConfig customSvc = new ApiLinkProperties.ServiceConfig(
+                "classpath:specs/local-mock-commerce-oas30.yaml",
+                "e1aaf788e85cc2f8d6ff5dc9e4441338c07ff3b7c5ab96a097e40bf397b723f8",
+                "https://api.custom.example.com",
+                List.of("api.custom.example.com"),
+                3000, 15000, auth, expose,
+                Map.of(),
+                16_384,
+                new ApiLinkProperties.ServiceRateLimitOverride(2, 1, 2),
+                new ApiLinkProperties.ServicePiiRedactionOverride(
+                        List.of("taxId", "bankAccount"),
+                        Map.of("customerCode", "CUST-[0-9]{8}")
+                )
+        );
+        ApiLinkProperties.ServiceConfig defaultSvc = new ApiLinkProperties.ServiceConfig(
+                "classpath:specs/local-mock-commerce-oas30.yaml",
+                "e1aaf788e85cc2f8d6ff5dc9e4441338c07ff3b7c5ab96a097e40bf397b723f8",
+                "https://api.other.example.com",
+                List.of("api.other.example.com"),
+                3000, 15000, auth, expose
+        );
+        ApiLinkProperties props = new ApiLinkProperties(
+                1, null, null,
+                ApiLinkProperties.DefaultsProperties.standard(),
+                Map.of("custom", customSvc, "other", defaultSvc)
+        );
+
+        // 1. Per-service Bucket4jRateLimiter enforces custom readPerMinute=2 while 'other' uses default 60
+        Bucket4jRateLimiter limiter = new Bucket4jRateLimiter(props, TimeMeter.SYSTEM_MILLISECONDS);
+        OwnerServiceKey customKey = new OwnerServiceKey("default", "custom");
+        OwnerServiceKey otherKey = new OwnerServiceKey("default", "other");
+        assertThat(limiter.tryConsume(customKey, ActionType.READ).allowed()).isTrue();
+        assertThat(limiter.tryConsume(customKey, ActionType.READ).allowed()).isTrue();
+        assertThat(limiter.tryConsume(customKey, ActionType.READ).allowed()).isFalse();
+        for (int i = 0; i < 5; i++) {
+            assertThat(limiter.tryConsume(otherKey, ActionType.READ).allowed()).isTrue();
+        }
+
+        // 2. Per-service additive PiiRedactor redacts global email + custom taxId & CUST-12345678 only for 'custom'
+        PiiRedactor serviceRedactor = new PiiRedactor(props);
+        JsonNode sample = objectMapper.readTree(
+                "{\"email\":\"a@b.com\",\"taxId\":\"99-887766\",\"note\":\"Ref CUST-12345678\",\"next_token\":\"t1\"}");
+
+        JsonNode customOut = serviceRedactor.redact("custom", sample).node();
+        assertThat(customOut.get("email").asString()).isEqualTo("[REDACTED]");
+        assertThat(customOut.get("taxId").asString()).isEqualTo("[REDACTED]");
+        assertThat(customOut.get("note").asString()).isEqualTo("Ref [REDACTED]");
+        assertThat(customOut.get("next_token").asString()).isEqualTo("t1");
+
+        JsonNode otherOut = serviceRedactor.redact("other", sample).node();
+        assertThat(otherOut.get("email").asString()).isEqualTo("[REDACTED]");
+        assertThat(otherOut.get("taxId").asString()).isEqualTo("99-887766");
+        assertThat(otherOut.get("note").asString()).isEqualTo("Ref CUST-12345678");
+
+        // 3. ToolInvocationPipeline enforces per-service maxResponseReturnBytes (16384) and service-scoped error redaction
+        OpenApiOperationSpec customOp = new OpenApiOperationSpec(
+                "custom__get", "custom", "Get", "GET", "/get",
+                ActionType.READ, List.of(), null, false,
+                Map.of("type", "object", "additionalProperties", false, "properties", Map.of()));
+        OpenApiConnector mockConnector = mock(OpenApiConnector.class);
+        when(mockConnector.activeToolNames()).thenReturn(java.util.Set.of("custom__get"));
+        when(mockConnector.findOperation("custom__get")).thenReturn(java.util.Optional.of(customOp));
+        CredentialProvider mockCreds = mock(CredentialProvider.class);
+        when(mockCreds.resolve(any())).thenReturn(
+                new CredentialProvider.ResolvedCredential("Authorization", "Bearer tok", OptionalLong.empty()));
+
+        ExecutionContext ctx = new ExecutionContext("default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
+        ToolInvocationPipeline pipeline = new ToolInvocationPipeline(
+                props, mockConnector, new Bucket4jRateLimiter(ApiLinkProperties.DefaultsProperties.standard().rateLimit(),
+                TimeMeter.SYSTEM_MILLISECONDS), mockCreds, new ResponseProjector(props), truncator,
+                serviceRedactor, new AuditLogger(new SimpleMeterRegistry()), objectMapper);
+
+        // 3a. 20 KB single non-array object fits default 24576, but fails closed under custom's 16384 cap!
+        byte[] twentyKbObject = ("{\"blob\":\"" + "z".repeat(19_000) + "\"}").getBytes(StandardCharsets.UTF_8);
+        when(mockConnector.execute(any(), any())).thenReturn(
+                new ToolExecutionOutput(200, twentyKbObject, "application/json", "r-1", OptionalLong.empty()));
+        InvocationResult tooLarge = pipeline.invoke(new ToolCall("custom__get", "custom", Map.of(), ctx));
+        assertThat(tooLarge).isInstanceOf(InvocationResult.Denied.class);
+        assertThat(((InvocationResult.Denied) tooLarge).code()).isEqualTo(ApiLinkException.ErrorCode.RESPONSE_TOO_LARGE);
+
+        // 3b. Upstream 400 JSON error redacts service-specific taxId & CUST pattern
+        byte[] jsonErr = "{\"error\":\"bad\",\"taxId\":\"TX-99\",\"detail\":\"for CUST-87654321\"}"
+                .getBytes(StandardCharsets.UTF_8);
+        when(mockConnector.execute(any(), any())).thenReturn(
+                new ToolExecutionOutput(400, jsonErr, "application/json", "r-2", OptionalLong.empty()));
+        InvocationResult errJsonRes = pipeline.invoke(new ToolCall("custom__get", "custom", Map.of(), ctx));
+        assertThat(((InvocationResult.Denied) errJsonRes).message())
+                .doesNotContain("TX-99")
+                .doesNotContain("CUST-87654321")
+                .contains("[REDACTED]");
+
+        // 3c. Upstream 502 plain-text error redacts service-specific CUST pattern
+        byte[] textErr = "Gateway error for CUST-11223344".getBytes(StandardCharsets.UTF_8);
+        when(mockConnector.execute(any(), any())).thenReturn(
+                new ToolExecutionOutput(502, textErr, "text/plain", "r-3", OptionalLong.empty()));
+        InvocationResult errTextRes = pipeline.invoke(new ToolCall("custom__get", "custom", Map.of(), ctx));
+        assertThat(((InvocationResult.Denied) errTextRes).message())
+                .contains("Gateway error for [REDACTED]")
+                .doesNotContain("CUST-11223344");
     }
 }

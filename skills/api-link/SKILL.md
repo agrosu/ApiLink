@@ -19,12 +19,12 @@ Use this skill whenever working on **ApiLink** (`org.arrowcast:api-link`, packag
 
 - [`README.md`](../../README.md) — Product overview, architecture diagram, `apilink.*` configuration schema, and local Docker Compose + `curl` verification guide.
 - [`pom.xml`](../../pom.xml) — Maven build configuration (`org.arrowcast:api-link`, Java 21, Spring Boot 4.2.0, Spring AI 2.1.0, Jackson 3, Failsafe `*IT.java`).
-- [`src/main/java/org/arrowcast/apilink/`](../../src/main/java/org/arrowcast/apilink/) — Application source packages (`spi`, `config`, `http`, `oauth`, `connector.openapi`, `gateway`, `security`, `mcp`, `local`).
+- [`src/main/java/org/arrowcast/apilink/`](../../src/main/java/org/arrowcast/apilink/) — Application source packages (`spi`, `config`, `http`, `oauth`, `admin`, `connector.openapi`, `gateway`, `security`, `mcp`, `local`).
 - [`src/main/resources/application.yaml`](../../src/main/resources/application.yaml) — Default production-safe configuration (`apilink.oauth.enabled=false`).
 - [`src/main/resources/application-local.yaml`](../../src/main/resources/application-local.yaml) — Local profile (`local & !prod`) wired to local PostgreSQL and `LocalMockUpstreamServer`.
-- [`src/main/resources/db/migration/V1__init_oauth_vault.sql`](../../src/main/resources/db/migration/V1__init_oauth_vault.sql) — Conditional PostgreSQL OAuth 2.0 token & pending-flow schema.
+- [`src/main/resources/db/migration/`](../../src/main/resources/db/migration/) — Conditional PostgreSQL OAuth 2.0 token & pending-flow Flyway migrations (`V1`, `V2`).
 - [`src/test/java/org/arrowcast/apilink/`](../../src/test/java/org/arrowcast/apilink/) — Unit tests (`*Test.java`) and Testcontainers integration tests (`*IT.java`).
-- [`docs/designs/apilink-v0.1.md`](../../docs/designs/apilink-v0.1.md) — Reviewed v0.1 architecture and implementation plan.
+- [`docs/designs/apilink-v0.1.md`](../../docs/designs/apilink-v0.1.md) & [`docs/designs/apilink-v0.2.md`](../../docs/designs/apilink-v0.2.md) — Reviewed v0.1 & v0.2 architecture and implementation plans.
 
 ## Build, Test & Run Commands
 
@@ -37,11 +37,12 @@ Always use the included Maven Wrapper (`./mvnw`) so builds stay reproducible acr
 # Run unit tests only (no Docker required)
 ./mvnw test
 
-# Run memory-capped OpenAPI compaction & RE2J redaction checks
-./mvnw test -Dtest='OpenApiCatalogLoaderTest,PiiRedactorAndTruncatorTest' -DargLine='-Xmx512m'
+# Run memory-capped OpenAPI compaction, projection & RE2J redaction checks
+./mvnw test -Dtest='OpenApiCatalogLoaderTest,ResponseProjectorTest,PiiRedactorAndTruncatorTest' -DargLine='-Xmx512m'
 
-# Package executable JAR
+# Package executable JAR and run bootless dry-run validation
 ./mvnw clean package
+java -jar target/api-link-0.2.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true
 
 # Start locally with PostgreSQL (docker compose up -d postgres) + LocalMockUpstreamServer
 ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
@@ -72,5 +73,5 @@ Follow these non-negotiable security invariants on every change:
 - [ ] `./mvnw verify` passes with zero failures and zero compiler/deprecation warnings.
 - [ ] `apilink.oauth.enabled=false` boots with zero JDBC/Flyway beans and `apilink.oauth.enabled=true` migrates PostgreSQL cleanly (`ApiLinkContextLoadIT`).
 - [ ] No real secrets, tokens, or local IDE artifacts are staged.
-- [ ] New `apilink.*` configuration keys are documented in [`README.md`](../../README.md) and [`docs/designs/apilink-v0.1.md`](../../docs/designs/apilink-v0.1.md) with env-var defaults.
-- [ ] Architecture, endpoints, and configuration schemas match [`docs/designs/apilink-v0.1.md`](../../docs/designs/apilink-v0.1.md) and [`README.md`](../../README.md).
+- [ ] New `apilink.*` configuration keys are documented in [`README.md`](../../README.md) and [`docs/designs/apilink-v0.2.md`](../../docs/designs/apilink-v0.2.md) with env-var defaults.
+- [ ] Architecture, endpoints, and configuration schemas match [`docs/designs/apilink-v0.2.md`](../../docs/designs/apilink-v0.2.md) and [`README.md`](../../README.md).
