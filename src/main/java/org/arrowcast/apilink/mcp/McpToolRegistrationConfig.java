@@ -61,8 +61,18 @@ public class McpToolRegistrationConfig {
      */
     @Bean
     public McpServerCustomizer<McpServer.StatelessSyncSpecification> mcpStatelessSyncServerCustomizer() {
-        return spec -> spec.validateToolInputs(false);
+        return spec -> spec
+                .validateToolInputs(false)
+                .capabilities(HANDSHAKE_CAPABILITIES);
     }
+
+    /** Capabilities advertised in the {@code initialize} handshake (overrides auto-configured defaults). */
+    static final McpSchema.ServerCapabilities HANDSHAKE_CAPABILITIES = McpSchema.ServerCapabilities.builder()
+            .completions()
+            .prompts(false)
+            .resources(false, true)
+            .tools(true)
+            .build();
 
     @Bean
     public List<McpStatelessServerFeatures.SyncToolSpecification> apiLinkMcpToolSpecifications(

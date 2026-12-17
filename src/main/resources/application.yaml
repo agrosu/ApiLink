@@ -36,6 +36,9 @@ spring:
       server:
         protocol: STATELESS
         type: SYNC
+        name: apilink-mcp-proxy
+        version: 1.0.0
+        instructions: "This server is a policy-enforced MCP proxy over OpenAPI services. Do not reason over raw OpenAPI URLs or invent endpoints.\n\nRules:\n1. Always start by inspecting available services or calling api__search_endpoints before claiming a capability is missing.\n2. Call api__get_endpoint_schema to confirm required parameters and scopes before calling api__call_endpoint.\n3. Read-only operations may run directly. Write/delete operations (marked destructive or non-readOnly) require explicit user confirmation unless dry_run is true.\n4. Resolve prerequisite IDs (such as authenticated user ID or tenant ID) before calling scoped endpoints.\n5. If an upstream call returns 403 or 404, report the exact status and scope/tier reason from the response envelope rather than retrying blindly."
         streamable-http:
           mcp-endpoint: /mcp
 
