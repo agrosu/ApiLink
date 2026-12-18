@@ -3,7 +3,7 @@ name: api-link
 license: Apache-2.0
 description: >-
   Project guide, Core Engineering & Hygiene Baseline, and security guardrails
-  for ApiLink (org.arrowcast:api-link) — a self-hosted, vendor-agnostic MCP
+  for ApiLink (io.github.agrosu:apilink-parent) — a self-hosted, vendor-agnostic MCP
   security gateway for OpenAPI 3.x services with conditional OAuth 2.0 token
   vaulting. Use when planning, implementing, testing, reviewing, or documenting
   changes in this repository.
@@ -13,18 +13,15 @@ metadata:
 
 # ApiLink Project Skill
 
-Use this skill whenever working on **ApiLink** (`org.arrowcast:api-link`, package `org.arrowcast.apilink`) — a self-hosted **Stateless MCP Security Gateway** for OpenAPI 3.x services with conditional PostgreSQL OAuth 2.0 token vaulting, built on **Java 21**, **Spring Boot 4.2.0**, **Spring AI 2.1.0**, and **Maven**.
+Use this skill whenever working on **ApiLink** (`io.github.agrosu:apilink-core` / `apilink-server`, package `io.github.agrosu.apilink`) — a self-hosted **Stateless MCP Security Gateway** for OpenAPI 3.x services with conditional PostgreSQL OAuth 2.0 token vaulting, built on **Java 21**, **Spring Boot 4.2.0**, **Spring AI 2.1.0**, and **Maven**.
 
 ## Repository Map
 
-- [`README.md`](../../README.md) — Product overview, architecture diagram, `apilink.*` configuration schema, and local Docker Compose + `curl` verification guide.
-- [`pom.xml`](../../pom.xml) — Maven build configuration (`org.arrowcast:api-link`, Java 21, Spring Boot 4.2.0, Spring AI 2.1.0, Jackson 3, Failsafe `*IT.java`).
-- [`src/main/java/org/arrowcast/apilink/`](../../src/main/java/org/arrowcast/apilink/) — Application source packages (`spi`, `config`, `http`, `oauth`, `admin`, `connector.openapi`, `gateway`, `security`, `mcp`, `local`).
-- [`src/main/resources/application.yaml`](../../src/main/resources/application.yaml) — Default production-safe configuration (`apilink.oauth.enabled=false`).
-- [`src/main/resources/application-local.yaml`](../../src/main/resources/application-local.yaml) — Local profile (`local & !prod`) wired to local PostgreSQL and `LocalMockUpstreamServer`.
-- [`src/main/resources/db/migration/`](../../src/main/resources/db/migration/) — Conditional PostgreSQL OAuth 2.0 token & pending-flow Flyway migrations (`V1`, `V2`).
-- [`src/test/java/org/arrowcast/apilink/`](../../src/test/java/org/arrowcast/apilink/) — Unit tests (`*Test.java`) and Testcontainers integration tests (`*IT.java`).
-- [`docs/designs/apilink-v0.1.md`](../../docs/designs/apilink-v0.1.md) & [`docs/designs/apilink-v0.2.md`](../../docs/designs/apilink-v0.2.md) — Reviewed v0.1 & v0.2 architecture and implementation plans.
+- [`README.md`](../../README.md) — Product overview, architecture diagram, `apilink.*` configuration schema, GitHub Packages consumption, and local Docker Compose + `curl` verification guide.
+- [`pom.xml`](../../pom.xml) — Multi-module Maven parent (`io.github.agrosu:apilink-parent`, Java 21, Spring Boot 4.2.0, Spring AI 2.1.0, Jackson 3).
+- [`apilink-core/`](../../apilink-core/) — Published plain library JAR (`io.github.agrosu:apilink-core`, packages `spi`, `config`, `http`, `oauth`, `connector.openapi`, `gateway`, `mcp`) with flattened standalone POM and optional Spring AI MCP dependency.
+- [`apilink-server/`](../../apilink-server/) — Standalone runnable Spring Boot server (`io.github.agrosu:apilink-server`, package `io.github.agrosu.apilink.server.*`) containing `JdbcTokenVault`, Flyway migrations (`V1`–`V3`), `OAuth2SetupController`, `security`, `admin`, `local`, `application*.yaml`, and `META-INF/spring.factories`.
+- [`docs/designs/`](../../docs/designs/) — Reviewed v0.1–v0.4 architecture and implementation plans.
 
 ## Build, Test & Run Commands
 
@@ -40,12 +37,12 @@ Always use the included Maven Wrapper (`./mvnw`) so builds stay reproducible acr
 # Run memory-capped OpenAPI compaction, projection & RE2J redaction checks
 ./mvnw test -Dtest='OpenApiCatalogLoaderTest,ResponseProjectorTest,PiiRedactorAndTruncatorTest' -DargLine='-Xmx512m'
 
-# Package executable JAR and run bootless dry-run validation
+# Package library + executable JAR and run bootless dry-run validation
 ./mvnw clean package
-java -jar target/api-link-0.3.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true
+java -jar apilink-server/target/apilink-server-0.4.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true
 
 # Start locally with PostgreSQL (docker compose up -d postgres) + LocalMockUpstreamServer
-./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+./mvnw -pl apilink-server spring-boot:run -Dspring-boot.run.profiles=local
 ```
 
 ## 1. The Core Engineering & Hygiene Baseline

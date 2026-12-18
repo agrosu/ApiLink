@@ -4,7 +4,7 @@
 *   **Status:** Implemented & Verified (Stage A Hardening + Stage B Phases 1–4 Complete)
 *   **Date:** 2026-12-17
 *   **Predecessor:** [`docs/designs/apilink-v0.1.md`](./apilink-v0.1.md) (`v0.1` — Implemented & Verified)
-*   **Target Release:** `v0.2.0` (`org.arrowcast:api-link`, package `org.arrowcast.apilink`)
+*   **Target Release:** `v0.2.0` (`io.github.agrosu:api-link`, package `io.github.agrosu.apilink`)
 
 --------------------------------------------------------------------------------
 
@@ -192,7 +192,7 @@ When `auth.isOAuth2ClientCredentials()`:
 
 #### 3.4 `OAuth2ClientCredentialsCoordinator` (New Class)
 
-- **Package:** `org.arrowcast.apilink.oauth.OAuth2ClientCredentialsCoordinator` (always-on `@Component`, zero DB).
+- **Package:** `io.github.agrosu.apilink.oauth.OAuth2ClientCredentialsCoordinator` (always-on `@Component`, zero DB).
 - **Constructors & Determinism:** Provide an `@Autowired` production constructor (`Clock.systemUTC()`) and a package-private constructor accepting `Clock` (wired into Caffeine `.ticker(...)`) so unit tests run deterministically with zero sleeps or real network calls.
 - **State:**
   - `Cache<String, CachedClientToken> tokenCache` backed by Caffeine (`maximumSize = 1_000`, `expireAfterAccess = Duration.ofHours(2)`). `CachedClientToken` (`accessToken`, `tokenType`, `expiresAt`, `version`) **must** override `toString()` to emit `accessToken=[REDACTED]`.
@@ -226,7 +226,7 @@ Widen `@Order(2)` matcher from `/admin/oauth/**` to `.securityMatcher("/admin", 
 
 #### 4.2 `GET /admin/services` (New `AdminServiceController`, Always-On)
 
-- **Class:** `org.arrowcast.apilink.admin.AdminServiceController` (`@RestController`, no DB condition).
+- **Class:** `io.github.agrosu.apilink.admin.AdminServiceController` (`@RestController`, no DB condition).
 - **Catalog Accessor & Secrets Hygiene:** Add `OpenApiConnector.listOperationsForService(String serviceId)` returning `List<OpenApiOperationSpec>` sorted deterministically by `toolName` ascending; `services[]` is sorted deterministically by `serviceId` ascending. Expose only non-sensitive metadata (`defaultHeaderNames` as sorted header *names* only—never values, secrets, or local filesystem paths).
 - **PR Staging Note:** In Phase 2, `defaultHeaderNames` is empty, `hasResponseProjection` defaults to `false`, and `piiRedaction` reflects defaults until Phase 3 wires per-service overrides and `ResponseProjector`, so Phase 2 compiles and ships independently.
 - **Response (`200 OK`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`):**
@@ -273,7 +273,7 @@ Widen `@Order(2)` matcher from `/admin/oauth/**` to `.securityMatcher("/admin", 
 #### 4.3 `GET /admin/oauth/status` & `DELETE /admin/oauth/{serviceId}` (`OAuth2SetupController`, Conditional on `apilink.oauth.enabled=true`)
 
 1. **`GET /admin/oauth/status`:**
-   - Adds a dedicated ciphertext-free immutable projection `OAuthTokenStatusRecord` (`org.arrowcast.apilink.oauth`) and `JdbcTokenVault.findAllTokenStatusesByOwner(String ownerId)` ordered by `service_id`.
+   - Adds a dedicated ciphertext-free immutable projection `OAuthTokenStatusRecord` (`io.github.agrosu.apilink.oauth`) and `JdbcTokenVault.findAllTokenStatusesByOwner(String ownerId)` ordered by `service_id`.
    - The SQL projection selects **only** metadata columns (`owner_id`, `service_id`, `status`, `key_id`, `token_type`, `scopes`, `access_token_expires_at`, `refresh_token_expires_at`, `last_error_code`, `version`, `updated_at`) plus `(refresh_token_iv IS NOT NULL AND octet_length(refresh_token_iv) > 0 AND refresh_token_ct IS NOT NULL AND octet_length(refresh_token_ct) > 0) AS has_refresh_token` — **never** selecting `access_token_ct`, `access_token_iv`, `refresh_token_ct`, or `refresh_token_iv` from PostgreSQL.
    - Iterates all configured `oauth2-authorization-code` services (sorted by `serviceId` ascending, merging stored rows for `ownerId = "default"`). Orphaned DB rows whose `service_id` is no longer configured are omitted; `oauth2-client-credentials` and `static-header` services are surfaced in `GET /admin/services`, not here.
    - **Response (`200 OK`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`):**
@@ -405,7 +405,7 @@ apilink:
 *(Global field-name exemptions remain centralized in the single audited `apilink.defaults.pii-redaction.exclude-field-names` list so no service override can weaken global field-name PII redaction.)*
 
 - **Shared Header Validation Policy & Precedence (`OpenApiConnector` & `ApiLinkConfigValidator`):**
-  - Extract a single shared header policy (`OutboundHeaderPolicy` in `org.arrowcast.apilink.http`) holding `HEADER_NAME_PATTERN` and `FORBIDDEN_HEADERS` — adding **`accept-encoding`** so neither `default-headers` nor runtime tool headers can request compressed upstream responses while auto-decompression is disabled.
+  - Extract a single shared header policy (`OutboundHeaderPolicy` in `io.github.agrosu.apilink.http`) holding `HEADER_NAME_PATTERN` and `FORBIDDEN_HEADERS` — adding **`accept-encoding`** so neither `default-headers` nor runtime tool headers can request compressed upstream responses while auto-decompression is disabled.
   - Validate `service.default-headers` at boot against RFC 7230 token syntax, reject CRLF/control chars, reject `FORBIDDEN_HEADERS`, `x-forwarded-*`, `Authorization`, and `auth.header-name` (static-header), and redact all `default-headers` values in `ServiceConfig.toString()`, logs, and `/admin/services` (exposing header names only).
   - Apply safe built-in defaults (`Accept: application/json`, `User-Agent: ApiLink/0.2`) → overlay `service.default-headers` (case-insensitive deduplication so duplicates like `Accept`/`accept` are never sent) → overlay validated per-call operation `headers` (failing closed with `INVALID_ARGUMENTS` if a runtime caller attempts to override a configured `default-headers` key) → apply `credential` header last (never overridable).
 - **Per-Service Bounds (`ApiLinkConfigValidator`, `Bucket4jRateLimiter`, `PiiRedactor`, `ToolInvocationPipeline`):**
@@ -446,7 +446,7 @@ apilink:
   - Pattern: `^(\[\]\.|[a-zA-Z0-9_$-]+(\[\])?\.)*[a-zA-Z0-9_$-]+$`, max depth `16`, max `64` paths per tool (rejecting bare `[]`, trailing `[]`, and malformed/empty segments at boot).
   - `include-fields` and `exclude-fields` are **mutually exclusive** per tool (non-empty one or the other; failing closed at boot if both or neither are set).
   - **Service-Local Ownership:** `OpenApiCatalogLoader` validates each service's `expose.response-projections` keys strictly against **that service's** active compiled tool names (`activeTools.keySet()`), rejecting cross-service or dangling keys at boot. `ResponseProjector` aggregates all services' validated configs into an immutable `Map<String, CompiledProjection>` keyed by `toolName`.
-- **Runtime Execution & Edge-Case Semantics (`ResponseProjector` in `org.arrowcast.apilink.gateway`):**
+- **Runtime Execution & Edge-Case Semantics (`ResponseProjector` in `io.github.agrosu.apilink.gateway`):**
   - Runs on parsed `2xx` `JsonNode` **before** `JsonTruncator` and `PiiRedactor` (updating Step 6 of v0.1's pipeline to **Project → Truncate → Redact → Final Budget**), always constructing a fresh tree without mutating the parsed input `JsonNode`:
     1. `include-fields`: retains only matched paths while preserving array structure. Overlapping paths (e.g., `customer` and `customer.id`) collapse to the broader ancestor (`customer`). Matched empty arrays (both nested `"items": []` and root `[]` under `[].id`) are preserved as `[]`. Each object element inside a matched array is projected to `{}` if none of its selected child fields are present (preserving array cardinality). A root JSON primitive passes through only if `null`, otherwise yields `{}`.
     2. `exclude-fields`: clones the tree while omitting any node matching an excluded path (overlapping paths collapse to the broader ancestor). Matched empty arrays (nested or root) and JSON primitive roots pass through unchanged.
