@@ -39,25 +39,21 @@ public final class McpAuditFilter extends OncePerRequestFilter {
 	protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
 			throws ServletException, IOException {
 		long startNanos = System.nanoTime();
-		try {
-			filterChain.doFilter(request, response);
-		}
-		finally {
-			Object methodAttr = request.getAttribute(McpRequestAttributes.ATTR_MCP_METHOD);
-			if (METHOD_TOOLS_CALL.equals(methodAttr)) {
-				String toolName = stringAttr(request, McpRequestAttributes.ATTR_MCP_TOOL_NAME);
-				Set<String> activeTools = openApiConnector.activeToolNames();
-				if (toolName.isEmpty() || !activeTools.contains(toolName)) {
-					String correlationId = stringAttr(request, McpRequestAttributes.ATTR_CORRELATION_ID);
-					String mcpRequestId = stringAttr(request, McpRequestAttributes.ATTR_MCP_REQUEST_ID);
-					ExecutionContext ctx = new ExecutionContext("default", "MCP_CLIENT", "runtime-token",
-							correlationId.isEmpty() ? UUID.randomUUID().toString() : correlationId, mcpRequestId,
-							UUID.randomUUID().toString());
-					long elapsedMs = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
-					auditLogger.logToolDenied(ctx, "", toolName, "", "", "UNKNOWN_TOOL", elapsedMs, false);
-				}
+		Object methodAttr = request.getAttribute(McpRequestAttributes.ATTR_MCP_METHOD);
+		if (METHOD_TOOLS_CALL.equals(methodAttr)) {
+			String toolName = stringAttr(request, McpRequestAttributes.ATTR_MCP_TOOL_NAME);
+			Set<String> activeTools = openApiConnector.activeToolNames();
+			if (toolName.isEmpty() || !activeTools.contains(toolName)) {
+				String correlationId = stringAttr(request, McpRequestAttributes.ATTR_CORRELATION_ID);
+				String mcpRequestId = stringAttr(request, McpRequestAttributes.ATTR_MCP_REQUEST_ID);
+				ExecutionContext ctx = new ExecutionContext("default", "MCP_CLIENT", "runtime-token",
+						correlationId.isEmpty() ? UUID.randomUUID().toString() : correlationId, mcpRequestId,
+						UUID.randomUUID().toString());
+				long elapsedMs = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
+				auditLogger.logToolDenied(ctx, "", toolName, "", "", "UNKNOWN_TOOL", elapsedMs, false);
 			}
 		}
+		filterChain.doFilter(request, response);
 	}
 
 	private static String stringAttr(HttpServletRequest request, String name) {
