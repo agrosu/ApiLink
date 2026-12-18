@@ -64,15 +64,21 @@ public class JdbcTokenVault {
                 .optional();
     }
 
+    private static final String STATUS_COLUMNS = """
+            owner_id, service_id, status, key_id,
+            (refresh_token_iv IS NOT NULL AND octet_length(refresh_token_iv) > 0
+             AND refresh_token_ct IS NOT NULL AND octet_length(refresh_token_ct) > 0) AS has_refresh_token,
+            token_type, scopes,
+            access_token_expires_at, refresh_token_expires_at,
+            last_error_code, version, updated_at,
+            last_refreshed_at, consecutive_refresh_failures,
+            refresh_lease_owner, refresh_lease_until
+            """;
+    private static final int REFRESH_CANDIDATE_LIMIT = 500;
+
     public List<OAuthTokenStatusRecord> findAllTokenStatusesByOwner(String ownerId) {
         Objects.requireNonNull(ownerId, "ownerId must not be null");
-        return jdbcClient.sql("""
-                SELECT owner_id, service_id, status, key_id,
-                       (refresh_token_iv IS NOT NULL AND octet_length(refresh_token_iv) > 0
-                        AND refresh_token_ct IS NOT NULL AND octet_length(refresh_token_ct) > 0) AS has_refresh_token,
-                       token_type, scopes,
-                       access_token_expires_at, refresh_token_expires_at,
-                       last_error_code, version, updated_at
+        return jdbcClient.sql("SELECT " + STATUS_COLUMNS + """
                 FROM oauth_tokens
                 WHERE owner_id = :ownerId
                 ORDER BY service_id
@@ -80,6 +86,118 @@ public class JdbcTokenVault {
                 .param("ownerId", ownerId)
                 .query(JdbcTokenVault::mapTokenStatusRecord)
                 .list();
+    }
+
+    public Optional<OAuthTokenStatusRecord> findTokenStatus(OwnerServiceKey key) {
+        Objects.requireNonNull(key, "key must not be null");
+        return jdbcClient.sql("SELECT " + STATUS_COLUMNS + """
+                FROM oauth_tokens
+                WHERE owner_id = :ownerId AND service_id = :serviceId
+                """)
+                .param("ownerId", key.ownerId())
+                .param("serviceId", key.serviceId())
+                .query(JdbcTokenVault::mapTokenStatusRecord)
+                .optional();
+    }
+
+    /**
+     * Ciphertext-free list of {@code ACTIVE} rows that hold a refresh token, oldest
+     * {@code last_refreshed_at} first, for the background refresher's due-selection.
+     */
+    public List<OAuthTokenStatusRecord> findRefreshCandidates() {
+        return jdbcClient.sql("SELECT " + STATUS_COLUMNS + """
+                FROM oauth_tokens
+                WHERE status = 'ACTIVE'
+                  AND refresh_token_iv IS NOT NULL AND octet_length(refresh_token_iv) > 0
+                  AND refresh_token_ct IS NOT NULL AND octet_length(refresh_token_ct) > 0
+                ORDER BY last_refreshed_at
+                LIMIT :limit
+                """)
+                .param("limit", REFRESH_CANDIDATE_LIMIT)
+                .query(JdbcTokenVault::mapTokenStatusRecord)
+                .list();
+    }
+
+    /**
+     * Atomically claims the refresh lease for one row using PostgreSQL {@code now()} (never the
+     * app clock). A lease is active while {@code refresh_lease_owner} is set and
+     * {@code refresh_lease_until} is in the future. When {@code refresh_lease_owner} is null and
+     * {@code refresh_lease_until} is in the future the row is in backoff, which only the
+     * background path ({@code honorBackoff = true}) respects.
+     *
+     * @return {@code true} when exactly one row was claimed
+     */
+    public boolean tryClaimRefreshLease(
+            OwnerServiceKey key,
+            long expectedVersion,
+            String leaseOwner,
+            long leaseSeconds,
+            boolean honorBackoff
+    ) {
+        Objects.requireNonNull(key, "key must not be null");
+        Objects.requireNonNull(leaseOwner, "leaseOwner must not be null");
+        String backoffClause = honorBackoff
+                ? " AND (refresh_lease_until IS NULL OR refresh_lease_until <= now())"
+                : "";
+        return Boolean.TRUE.equals(transactionTemplate.execute(status -> {
+            int rows = jdbcClient.sql("""
+                    UPDATE oauth_tokens
+                    SET refresh_lease_owner = :leaseOwner,
+                        refresh_lease_until = now() + (:leaseSeconds * interval '1 second')
+                    WHERE owner_id = :ownerId
+                      AND service_id = :serviceId
+                      AND status = 'ACTIVE'
+                      AND version = :expectedVersion
+                      AND (refresh_lease_owner IS NULL OR refresh_lease_until <= now())
+                    """ + backoffClause)
+                    .param("leaseOwner", leaseOwner)
+                    .param("leaseSeconds", leaseSeconds)
+                    .param("ownerId", key.ownerId())
+                    .param("serviceId", key.serviceId())
+                    .param("expectedVersion", expectedVersion)
+                    .update();
+            return rows == 1;
+        }));
+    }
+
+    /**
+     * Releases a lease held by {@code leaseOwner}. With a non-null {@code errorCode} this records a
+     * failed attempt: increments {@code consecutive_refresh_failures}, stores the code, and (when
+     * {@code backoffSeconds > 0}) leaves {@code refresh_lease_until} in the future with a null owner
+     * so the background path waits. Does not change {@code version}.
+     */
+    public boolean releaseRefreshLease(
+            OwnerServiceKey key,
+            String leaseOwner,
+            String errorCode,
+            long backoffSeconds
+    ) {
+        Objects.requireNonNull(key, "key must not be null");
+        Objects.requireNonNull(leaseOwner, "leaseOwner must not be null");
+        boolean failure = errorCode != null;
+        String boundedError = !failure ? null : (errorCode.length() > 128 ? errorCode.substring(0, 128) : errorCode);
+        long backoff = failure ? Math.max(0L, backoffSeconds) : 0L;
+        return Boolean.TRUE.equals(transactionTemplate.execute(status -> {
+            int rows = jdbcClient.sql("""
+                    UPDATE oauth_tokens
+                    SET refresh_lease_owner = NULL,
+                        refresh_lease_until = CASE WHEN :backoff > 0
+                            THEN now() + (:backoff * interval '1 second') ELSE NULL END,
+                        consecutive_refresh_failures = consecutive_refresh_failures + :failureIncrement,
+                        last_error_code = COALESCE(:errorCode, last_error_code)
+                    WHERE owner_id = :ownerId
+                      AND service_id = :serviceId
+                      AND refresh_lease_owner = :leaseOwner
+                    """)
+                    .param("backoff", backoff)
+                    .param("failureIncrement", failure ? 1 : 0)
+                    .param("errorCode", boundedError)
+                    .param("ownerId", key.ownerId())
+                    .param("serviceId", key.serviceId())
+                    .param("leaseOwner", leaseOwner)
+                    .update();
+            return rows == 1;
+        }));
     }
 
     public DeleteResult deleteTokenAndPendingFlows(OwnerServiceKey key) {
@@ -104,8 +222,14 @@ public class JdbcTokenVault {
         return result == null ? new DeleteResult(0, 0) : result;
     }
 
-    public boolean saveRefreshedToken(OAuthTokenRecord updated, long expectedVersion) {
+    /**
+     * Compare-and-swap commit of a refreshed token. Requires both the expected {@code version} and
+     * that {@code leaseOwner} still owns the lease (owner, not lease time: an expired lease that no
+     * peer claimed must still commit so a provider-rotated refresh token is never dropped).
+     */
+    public boolean saveRefreshedToken(OAuthTokenRecord updated, long expectedVersion, String leaseOwner) {
         Objects.requireNonNull(updated, "updated must not be null");
+        Objects.requireNonNull(leaseOwner, "leaseOwner must not be null");
         return Boolean.TRUE.equals(transactionTemplate.execute(status -> {
             int rows = jdbcClient.sql("""
                     UPDATE oauth_tokens
@@ -120,11 +244,16 @@ public class JdbcTokenVault {
                         access_token_expires_at = :accessTokenExpiresAt,
                         refresh_token_expires_at = :refreshTokenExpiresAt,
                         last_error_code = NULL,
+                        last_refreshed_at = now(),
+                        consecutive_refresh_failures = 0,
+                        refresh_lease_owner = NULL,
+                        refresh_lease_until = NULL,
                         version = version + 1,
                         updated_at = now()
                     WHERE owner_id = :ownerId
                       AND service_id = :serviceId
                       AND version = :expectedVersion
+                      AND refresh_lease_owner = :leaseOwner
                     """)
                     .param("status", OAuthTokenRecord.Status.ACTIVE.name())
                     .param("keyId", updated.keyId())
@@ -139,6 +268,7 @@ public class JdbcTokenVault {
                     .param("ownerId", updated.ownerId())
                     .param("serviceId", updated.serviceId())
                     .param("expectedVersion", expectedVersion)
+                    .param("leaseOwner", leaseOwner)
                     .update();
             return rows == 1;
         }));
@@ -153,6 +283,8 @@ public class JdbcTokenVault {
                     UPDATE oauth_tokens
                     SET status = :status,
                         last_error_code = :errorCode,
+                        refresh_lease_owner = NULL,
+                        refresh_lease_until = NULL,
                         version = version + 1,
                         updated_at = now()
                     WHERE owner_id = :ownerId
@@ -178,14 +310,17 @@ public class JdbcTokenVault {
                     refresh_token_iv, refresh_token_ct,
                     token_type, scopes,
                     access_token_expires_at, refresh_token_expires_at,
-                    last_error_code, version, updated_at
+                    last_error_code, version, updated_at,
+                    last_refreshed_at, consecutive_refresh_failures,
+                    refresh_lease_owner, refresh_lease_until
                 ) VALUES (
                     :ownerId, :serviceId, :status, :keyId,
                     :accessTokenIv, :accessTokenCt,
                     :refreshTokenIv, :refreshTokenCt,
                     :tokenType, :scopes,
                     :accessTokenExpiresAt, :refreshTokenExpiresAt,
-                    NULL, 0, now()
+                    NULL, 0, now(),
+                    now(), 0, NULL, NULL
                 )
                 ON CONFLICT (owner_id, service_id) DO UPDATE SET
                     status = EXCLUDED.status,
@@ -199,6 +334,10 @@ public class JdbcTokenVault {
                     access_token_expires_at = EXCLUDED.access_token_expires_at,
                     refresh_token_expires_at = EXCLUDED.refresh_token_expires_at,
                     last_error_code = NULL,
+                    last_refreshed_at = now(),
+                    consecutive_refresh_failures = 0,
+                    refresh_lease_owner = NULL,
+                    refresh_lease_until = NULL,
                     version = oauth_tokens.version + 1,
                     updated_at = now()
                 """)
@@ -478,7 +617,11 @@ public class JdbcTokenVault {
                 toInstant(rs.getObject("refresh_token_expires_at", OffsetDateTime.class)),
                 rs.getString("last_error_code"),
                 rs.getLong("version"),
-                toInstant(rs.getObject("updated_at", OffsetDateTime.class))
+                toInstant(rs.getObject("updated_at", OffsetDateTime.class)),
+                toInstant(rs.getObject("last_refreshed_at", OffsetDateTime.class)),
+                rs.getInt("consecutive_refresh_failures"),
+                rs.getString("refresh_lease_owner"),
+                toInstant(rs.getObject("refresh_lease_until", OffsetDateTime.class))
         );
     }
 

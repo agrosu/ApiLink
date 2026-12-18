@@ -1,6 +1,6 @@
 # ApiLink v0.2 — First Real-World OpenAPI-to-MCP Connector & Operator UX
 
-*   **Author:** agrosu
+*   **Author:** ag
 *   **Status:** Implemented & Verified (Stage A Hardening + Stage B Phases 1–4 Complete)
 *   **Date:** 2026-12-17
 *   **Predecessor:** [`docs/designs/apilink-v0.1.md`](./apilink-v0.1.md) (`v0.1` — Implemented & Verified)
@@ -184,7 +184,7 @@ When `auth.isOAuth2ClientCredentials()`:
   - Remove `@ConditionalOnProperty(prefix = "apilink.oauth", ...)` so `OAuth2TokenClient` is always available (it has zero JDBC/DB dependencies—only `ApiLinkProperties`, `ServiceRestClients`, `BoundedStreamReader`, `ObjectMapper`).
   - Unconditionally add `"scope"` to `RESERVED_FORM_KEYS` (matching `OAuth2SetupController.RESERVED_AUTHORIZE_PARAMS`) so scopes are configured strictly via `auth.scopes`.
   - Keep `requireOAuthAuthConfig(String serviceId)` strictly for `oauth2-authorization-code` methods and add a separate `requireClientCredentialsAuthConfig(String serviceId)` enforcing `auth.isOAuth2ClientCredentials()`.
-  - Add permanent client-credentials error classification (`invalid_client`, `unauthorized_client`, `invalid_scope`, `unsupported_grant_type`, `invalid_request` — RFC 6749 §5.2) via `TokenExchangeException.isPermanentClientConfigError()` so permanent 4xx token-endpoint misconfigurations are never marked retryable.
+  - Add permanent client-credentials error classification (`invalid_client`, `unauthorized_client`, `invalid_scope`, `unsupported_grant_type`, `invalid_request` — RFC 6749 §5.2) via `TokenExchangeException.isPermanentClientConfigError()` so permanent 4xx token-endpoint misconfigurations are never marked retryable. *(Note: in v0.3, `invalid_client` and `unauthorized_client` were also removed from `PERMANENT_REAUTH_ERRORS` on the authorization-code refresh path so client misconfiguration no longer marks healthy grants `REAUTH_REQUIRED`; see `docs/designs/apilink-v0.3.md`.)*
   - Add `public TokenResponse requestClientCredentialsToken(String serviceId)`:
     - Calls `requireClientCredentialsAuthConfig(serviceId)`.
     - Builds form `grant_type=client_credentials`, adds `scope` joined by `auth.effectiveScopeDelimiter()` when `!auth.scopes().isEmpty()`, applies `client_secret_basic` / `client_secret_post`, and appends non-reserved `extra-token-params`.

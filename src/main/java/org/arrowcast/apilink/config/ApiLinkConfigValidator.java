@@ -473,6 +473,13 @@ public class ApiLinkConfigValidator implements InitializingBean {
             if (auth.effectiveRefreshSkewSeconds() < 0) {
                 violations.add(prefix + ".auth.refresh-skew-seconds must be >= 0");
             }
+            int keepAliveHours = auth.effectiveKeepAliveIntervalHours();
+            if (keepAliveHours < ApiLinkProperties.AuthConfig.MIN_KEEP_ALIVE_INTERVAL_HOURS
+                    || keepAliveHours > ApiLinkProperties.AuthConfig.MAX_KEEP_ALIVE_INTERVAL_HOURS) {
+                violations.add(prefix + ".auth.keep-alive-interval-hours must be between "
+                        + ApiLinkProperties.AuthConfig.MIN_KEEP_ALIVE_INTERVAL_HOURS + " and "
+                        + ApiLinkProperties.AuthConfig.MAX_KEEP_ALIVE_INTERVAL_HOURS);
+            }
             if (isNonBlank(auth.headerName()) || isNonBlank(auth.value())) {
                 violations.add(prefix + ".auth must not mix static-header fields with oauth2-authorization-code");
             }

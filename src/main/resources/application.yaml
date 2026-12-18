@@ -64,6 +64,8 @@ apilink:
     active-key-id: ${APILINK_ACTIVE_KEY_ID:v1}
     encryption-keys:
       v1: ${APILINK_ENCRYPTION_KEY_V1:}
+    background-refresh:
+      enabled: true
   defaults:
     max-tools-per-service: 25
     max-description-chars: 200

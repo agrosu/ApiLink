@@ -10,7 +10,7 @@
     </parent>
     <groupId>org.arrowcast</groupId>
     <artifactId>api-link</artifactId>
-    <version>0.2.0-SNAPSHOT</version>
+    <version>0.3.0-SNAPSHOT</version>
     <name>ApiLink</name>
     <description>ApiLink — Vendor-Agnostic Stateful OAuth 2.0 &amp; OpenAPI 3.x MCP Security Gateway</description>
     <url>https://github.com/agrosu/ApiLink</url>
@@ -23,8 +23,8 @@
     </licenses>
     <developers>
         <developer>
-            <id>agrosu</id>
-            <name>Anatol Grosu</name>
+            <id>ag</id>
+            <name>A G</name>
             <url>https://github.com/agrosu</url>
         </developer>
     </developers>

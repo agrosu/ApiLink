@@ -51,7 +51,7 @@ The `local` profile (`src/main/resources/application-local.yaml`) preconfigures 
    Alternatively, build and run the executable JAR:
    ```bash
    ./mvnw -DskipTests clean package
-   java -jar target/api-link-0.2.0-SNAPSHOT.jar --spring.profiles.active=local
+   java -jar target/api-link-0.3.0-SNAPSHOT.jar --spring.profiles.active=local
    ```
 
 4. **Verify readiness on management port `8081`:**
@@ -241,7 +241,7 @@ apilink:
 Validate your YAML, `spec-sha256`, aliases, response projections, and JSON Schemas without opening ports or connecting to PostgreSQL:
 
 ```bash
-java -jar target/api-link-0.2.0-SNAPSHOT.jar \
+java -jar target/api-link-0.3.0-SNAPSHOT.jar \
   --spring.profiles.active=local \
   --spring.config.additional-location=file:./local-services.yaml \
   --apilink.validate-only=true
