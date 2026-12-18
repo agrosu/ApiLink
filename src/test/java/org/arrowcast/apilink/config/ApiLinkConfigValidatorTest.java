@@ -938,6 +938,61 @@ class ApiLinkConfigValidatorTest {
         );
     }
 
+    @Test
+    void rejectsOutOfRangeKeepAliveIntervalHours() {
+        ApiLinkProperties.AuthConfig lowAuth = new ApiLinkProperties.AuthConfig(
+                "oauth2-authorization-code",
+                "https://auth.shop.example.com/oauth/authorize",
+                "https://auth.shop.example.com/oauth/token",
+                "client-id",
+                "client-secret",
+                "client_secret_basic",
+                List.of("orders.read"),
+                " ",
+                true,
+                60,
+                Map.of(),
+                Map.of(),
+                null,
+                null,
+                null,
+                true,
+                0
+        );
+        ApiLinkProperties.AuthConfig highAuth = new ApiLinkProperties.AuthConfig(
+                "oauth2-authorization-code",
+                "https://auth.shop.example.com/oauth/authorize",
+                "https://auth.shop.example.com/oauth/token",
+                "client-id",
+                "client-secret",
+                "client_secret_basic",
+                List.of("orders.read"),
+                " ",
+                true,
+                60,
+                Map.of(),
+                Map.of(),
+                null,
+                null,
+                null,
+                true,
+                721
+        );
+        ApiLinkProperties base = oauthEnabledProperties();
+        ApiLinkProperties.ServiceConfig orig = base.services().get("shop");
+        ApiLinkProperties.ServiceConfig lowService = new ApiLinkProperties.ServiceConfig(
+                orig.specPath(), orig.specSha256(), orig.baseUrl(), orig.allowedHosts(),
+                orig.connectTimeoutMs(), orig.readTimeoutMs(), lowAuth, orig.expose());
+        ApiLinkProperties.ServiceConfig highService = new ApiLinkProperties.ServiceConfig(
+                orig.specPath(), orig.specSha256(), orig.baseUrl(), orig.allowedHosts(),
+                orig.connectTimeoutMs(), orig.readTimeoutMs(), highAuth, orig.expose());
+
+        assertThatThrownBy(() -> validator(withService(base, "shop", lowService)).validate())
+                .hasMessageContaining("keep-alive-interval-hours");
+        assertThatThrownBy(() -> validator(withService(base, "shop", highService)).validate())
+                .hasMessageContaining("keep-alive-interval-hours");
+    }
+
     private static ApiLinkProperties withService(
             ApiLinkProperties base,
             String id,

@@ -3,8 +3,12 @@ package org.arrowcast.apilink.oauth;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -57,6 +61,7 @@ class OAuth2TokenCoordinatorTest {
         meterRegistry = new SimpleMeterRegistry();
         auditLogger = new AuditLogger(meterRegistry);
         coordinator = new OAuth2TokenCoordinator(props, tokenVault, tokenCipher, tokenClient, auditLogger, FIXED_CLOCK);
+        when(tokenVault.tryClaimRefreshLease(any(), anyLong(), anyString(), anyLong(), anyBoolean())).thenReturn(true);
     }
 
     @Test
@@ -184,12 +189,74 @@ class OAuth2TokenCoordinatorTest {
                         NOW.plusSeconds(3600), NOW.plusSeconds(86400)
                 )
         );
-        when(tokenVault.saveRefreshedToken(any(), eq(0L))).thenReturn(true);
+        when(tokenVault.saveRefreshedToken(any(), eq(0L), eq(coordinator.instanceId()))).thenReturn(true);
 
         CredentialProvider.ResolvedCredential cred = coordinator.forceRefreshIfVersionMatches(SHOP_KEY, 0L);
         assertThat(cred.headerValue()).isEqualTo("Bearer rotated-access");
         assertThat(cred.tokenVersion()).hasValue(1L);
         assertThat(coordinator.forceRefreshEpochCacheSize()).isEqualTo(1L);
+    }
+
+    @Test
+    void invalidClientKeepsTokenActiveAndReleasesLeaseInsteadOfMarkingReauthRequired() {
+        OAuthTokenRecord staleExpired = tokenRecord("old-access", "valid-refresh", NOW.minusSeconds(30), 2L);
+        when(tokenVault.findToken(SHOP_KEY)).thenReturn(Optional.of(staleExpired));
+        when(tokenClient.refreshAccessToken("shop", "valid-refresh"))
+                .thenThrow(OAuth2TokenClient.TokenExchangeException.permanentClientConfig("invalid_client"));
+
+        assertThatThrownBy(() -> coordinator.resolve(SHOP_KEY))
+                .isInstanceOf(ApiLinkException.class)
+                .satisfies(ex -> {
+                    ApiLinkException apiEx = (ApiLinkException) ex;
+                    assertThat(apiEx.errorCode()).isEqualTo(ApiLinkException.ErrorCode.UPSTREAM_ERROR);
+                    assertThat(apiEx.retryable()).isFalse();
+                });
+
+        verify(tokenVault, never()).markReauthRequired(any(), anyString(), anyLong());
+        verify(tokenVault).releaseRefreshLease(eq(SHOP_KEY), eq(coordinator.instanceId()), eq("invalid_client"), anyLong());
+        assertThat(meterRegistry.find(AuditLogger.METRIC_OAUTH_REAUTH_REQUIRED).counter()).isNull();
+    }
+
+    @Test
+    void backgroundRefreshSkipsWhenNotDueAndMapsClientConfigErrorWithoutReauth() {
+        OAuthTokenStatusRecord freshStatus = new OAuthTokenStatusRecord(
+                "default", "shop", OAuthTokenRecord.Status.ACTIVE, "v1", true,
+                "Bearer", "orders.read", NOW.plusSeconds(3600), null, null, 1L, NOW,
+                NOW.minusSeconds(60), 0, null, null
+        );
+        when(tokenVault.findTokenStatus(SHOP_KEY)).thenReturn(Optional.of(freshStatus));
+        assertThat(coordinator.refreshInBackground(SHOP_KEY).outcome())
+                .isEqualTo(OAuth2TokenCoordinator.BackgroundRefreshOutcome.SKIPPED);
+
+        OAuthTokenStatusRecord dueStatus = new OAuthTokenStatusRecord(
+                "default", "shop", OAuthTokenRecord.Status.ACTIVE, "v1", true,
+                "Bearer", "orders.read", NOW.plusSeconds(3600), null, null, 1L, NOW.minusSeconds(44_000),
+                NOW.minusSeconds(44_000), 0, null, null
+        );
+        OAuthTokenRecord dueRecord = tokenRecord("old-access", "valid-refresh", NOW.plusSeconds(3600), 1L);
+        when(tokenVault.findTokenStatus(SHOP_KEY)).thenReturn(Optional.of(dueStatus));
+        when(tokenVault.findToken(SHOP_KEY)).thenReturn(Optional.of(dueRecord));
+        when(tokenClient.refreshAccessToken("shop", "valid-refresh"))
+                .thenThrow(OAuth2TokenClient.TokenExchangeException.permanentClientConfig("invalid_client"));
+
+        OAuth2TokenCoordinator.BackgroundRefreshResult result = coordinator.refreshInBackground(SHOP_KEY);
+        assertThat(result.outcome()).isEqualTo(OAuth2TokenCoordinator.BackgroundRefreshOutcome.CLIENT_CONFIG_ERROR);
+        assertThat(result.errorCode()).isEqualTo("invalid_client");
+        verify(tokenVault, never()).markReauthRequired(any(), anyString(), anyLong());
+        verify(tokenVault).releaseRefreshLease(eq(SHOP_KEY), eq(coordinator.instanceId()), eq("invalid_client"), anyLong());
+    }
+
+    @Test
+    void releasesLeaseInFinallyWhenUnexpectedRuntimeExceptionOccurs() {
+        OAuthTokenRecord staleExpired = tokenRecord("old-access", "valid-refresh", NOW.minusSeconds(30), 2L);
+        when(tokenVault.findToken(SHOP_KEY)).thenReturn(Optional.of(staleExpired));
+        when(tokenClient.refreshAccessToken("shop", "valid-refresh"))
+                .thenThrow(new IllegalStateException("unexpected failure"));
+
+        assertThatThrownBy(() -> coordinator.resolve(SHOP_KEY))
+                .isInstanceOf(IllegalStateException.class);
+
+        verify(tokenVault).releaseRefreshLease(SHOP_KEY, coordinator.instanceId(), null, 0L);
     }
 
     private OAuthTokenRecord tokenRecord(String accessToken, String refreshToken, Instant expiresAt, long version) {

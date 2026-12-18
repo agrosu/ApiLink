@@ -744,6 +744,8 @@ public class OAuth2SetupController {
                     null,
                     null,
                     null,
+                    null,
+                    null,
                     null
             );
         }
@@ -759,7 +761,9 @@ public class OAuth2SetupController {
                 formatInstant(row.refreshTokenExpiresAt()),
                 row.lastErrorCode(),
                 row.version(),
-                formatInstant(row.updatedAt())
+                formatInstant(row.updatedAt()),
+                formatInstant(row.lastRefreshedAt()),
+                row.consecutiveRefreshFailures()
         );
     }
 
@@ -816,7 +820,28 @@ public class OAuth2SetupController {
             String refreshTokenExpiresAt,
             String lastErrorCode,
             Long version,
-            String updatedAt
+            String updatedAt,
+            String lastRefreshedAt,
+            Integer consecutiveRefreshFailures
     ) {
+
+        public OAuthServiceStatus(
+                String serviceId,
+                String status,
+                String keyId,
+                boolean needsKeyRotation,
+                boolean hasRefreshToken,
+                String tokenType,
+                String scopes,
+                String accessTokenExpiresAt,
+                String refreshTokenExpiresAt,
+                String lastErrorCode,
+                Long version,
+                String updatedAt
+        ) {
+            this(serviceId, status, keyId, needsKeyRotation, hasRefreshToken, tokenType, scopes,
+                    accessTokenExpiresAt, refreshTokenExpiresAt, lastErrorCode, version, updatedAt,
+                    null, null);
+        }
     }
 }

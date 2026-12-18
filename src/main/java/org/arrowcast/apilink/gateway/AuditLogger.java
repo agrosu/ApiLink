@@ -29,6 +29,7 @@ public class AuditLogger {
     public static final String EVENT_OAUTH_LINK_FAILED = "OAUTH_LINK_FAILED";
     public static final String EVENT_OAUTH_REFRESH_FAILED = "OAUTH_REFRESH_FAILED";
     public static final String EVENT_OAUTH_REAUTH_REQUIRED = "OAUTH_REAUTH_REQUIRED";
+    public static final String EVENT_OAUTH_BACKGROUND_REFRESH = "OAUTH_BACKGROUND_REFRESH";
     public static final String EVENT_OAUTH_KEYS_ROTATED = "OAUTH_KEYS_ROTATED";
     public static final String EVENT_OAUTH_UNLINKED = "OAUTH_UNLINKED";
     public static final String EVENT_AUTH_REJECTED = "AUTH_REJECTED";
@@ -38,6 +39,7 @@ public class AuditLogger {
     public static final String METRIC_UPSTREAM_DURATION = "apilink.upstream.duration";
     public static final String METRIC_PII_REDACTIONS = "apilink.pii.redactions";
     public static final String METRIC_OAUTH_REAUTH_REQUIRED = "apilink.oauth.reauth.required";
+    public static final String METRIC_OAUTH_BACKGROUND_REFRESH = "apilink.oauth.background.refresh";
     public static final String METRIC_OAUTH_REFRESH_PERSIST_FAILURES = "apilink.oauth.refresh.persist.failures";
     public static final String METRIC_AUTH_REJECTED = "apilink.auth.rejected";
 
@@ -283,6 +285,30 @@ public class AuditLogger {
 
         Counter.builder(METRIC_OAUTH_REAUTH_REQUIRED)
                 .tag("service", safeService)
+                .register(meterRegistry)
+                .increment();
+    }
+
+    public void logOAuthBackgroundRefresh(
+            String ownerId,
+            String serviceId,
+            String outcome,
+            String errorCode
+    ) {
+        String safeService = sanitizeOrUnknown(serviceId);
+        String safeOutcome = sanitizeOrUnknown(outcome);
+        boolean success = "success".equals(outcome);
+        LoggingEventBuilder event = (success || "skipped".equals(outcome)) ? log.atInfo() : log.atWarn();
+        event.addKeyValue("event_type", EVENT_OAUTH_BACKGROUND_REFRESH)
+                .addKeyValue("owner_id", sanitize(ownerId))
+                .addKeyValue("service_id", safeService)
+                .addKeyValue("decision", safeOutcome)
+                .addKeyValue("error_code", sanitizeOrUnknown(errorCode))
+                .log("OAuth background token refresh");
+
+        Counter.builder(METRIC_OAUTH_BACKGROUND_REFRESH)
+                .tag("service", safeService)
+                .tag("outcome", safeOutcome)
                 .register(meterRegistry)
                 .increment();
     }

@@ -78,10 +78,25 @@ public record ApiLinkProperties(
             @DefaultValue("300") Integer stateTtlSeconds,
             @DefaultValue("30") Integer publicEndpointRequestsPerMinute,
             @DefaultValue("v1") String activeKeyId,
-            Map<String, String> encryptionKeys
+            Map<String, String> encryptionKeys,
+            @DefaultValue BackgroundRefreshProperties backgroundRefresh
     ) {
 
+        public OAuthProperties(
+                Boolean enabled,
+                String publicBaseUrl,
+                Integer stateTtlSeconds,
+                Integer publicEndpointRequestsPerMinute,
+                String activeKeyId,
+                Map<String, String> encryptionKeys
+        ) {
+            this(enabled, publicBaseUrl, stateTtlSeconds, publicEndpointRequestsPerMinute,
+                    activeKeyId, encryptionKeys, null);
+        }
+
+        @ConstructorBinding
         public OAuthProperties {
+            backgroundRefresh = backgroundRefresh == null ? new BackgroundRefreshProperties(true) : backgroundRefresh;
             enabled = enabled != null && enabled;
             publicBaseUrl = publicBaseUrl == null ? "" : publicBaseUrl;
             stateTtlSeconds = stateTtlSeconds == null ? 300 : stateTtlSeconds;
@@ -102,6 +117,20 @@ public record ApiLinkProperties(
                     + ", publicEndpointRequestsPerMinute=" + publicEndpointRequestsPerMinute
                     + ", activeKeyId=" + activeKeyId
                     + ", encryptionKeyIds=" + encryptionKeys.keySet() + "]";
+        }
+    }
+
+    /** Global switch for the in-process OAuth background token refresher (default on). */
+    public record BackgroundRefreshProperties(
+            @DefaultValue("true") Boolean enabled
+    ) {
+
+        public BackgroundRefreshProperties {
+            enabled = enabled == null || enabled;
+        }
+
+        public boolean isEnabled() {
+            return Boolean.TRUE.equals(enabled);
         }
     }
 
@@ -332,13 +361,41 @@ public record ApiLinkProperties(
             Map<String, String> extraTokenParams,
             String headerName,
             String headerPrefix,
-            String value
+            String value,
+            Boolean backgroundRefreshEnabled,
+            Integer keepAliveIntervalHours
     ) {
 
+        public static final int DEFAULT_KEEP_ALIVE_INTERVAL_HOURS = 12;
+        public static final int MIN_KEEP_ALIVE_INTERVAL_HOURS = 1;
+        public static final int MAX_KEEP_ALIVE_INTERVAL_HOURS = 720;
         public static final String TYPE_OAUTH2_AUTHORIZATION_CODE = "oauth2-authorization-code";
         public static final String TYPE_OAUTH2_CLIENT_CREDENTIALS = "oauth2-client-credentials";
         public static final String TYPE_STATIC_HEADER = "static-header";
 
+        public AuthConfig(
+                String type,
+                String authorizeUrl,
+                String tokenUrl,
+                String clientId,
+                String clientSecret,
+                String clientAuthMethod,
+                List<String> scopes,
+                String scopeDelimiter,
+                Boolean pkceEnabled,
+                Integer refreshSkewSeconds,
+                Map<String, String> extraAuthorizeParams,
+                Map<String, String> extraTokenParams,
+                String headerName,
+                String headerPrefix,
+                String value
+        ) {
+            this(type, authorizeUrl, tokenUrl, clientId, clientSecret, clientAuthMethod, scopes,
+                    scopeDelimiter, pkceEnabled, refreshSkewSeconds, extraAuthorizeParams,
+                    extraTokenParams, headerName, headerPrefix, value, null, null);
+        }
+
+        @ConstructorBinding
         public AuthConfig {
             scopes = copyStringList(scopes);
             extraAuthorizeParams = copyStringMap(extraAuthorizeParams);
@@ -373,6 +430,15 @@ public record ApiLinkProperties(
 
         public int effectiveRefreshSkewSeconds() {
             return refreshSkewSeconds == null ? 60 : refreshSkewSeconds;
+        }
+
+        public int effectiveKeepAliveIntervalHours() {
+            return keepAliveIntervalHours == null ? DEFAULT_KEEP_ALIVE_INTERVAL_HOURS : keepAliveIntervalHours;
+        }
+
+        /** Per-service opt-out; inherits the global switch when unset. */
+        public boolean effectiveBackgroundRefreshEnabled(boolean globalEnabled) {
+            return backgroundRefreshEnabled == null ? globalEnabled : backgroundRefreshEnabled;
         }
 
         public String effectiveHeaderPrefix() {
