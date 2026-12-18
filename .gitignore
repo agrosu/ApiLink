@@ -1,8 +1,18 @@
 HELP.md
 target/
+.flattened-pom.xml
 .mvn/wrapper/maven-wrapper.jar
 !**/src/main/**/target/
 !**/src/test/**/target/
+
+### Local Secrets & Config ###
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+local-services.yaml
 
 ### STS ###
 .apt_generated

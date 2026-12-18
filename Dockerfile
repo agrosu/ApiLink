@@ -4,12 +4,15 @@ FROM eclipse-temurin:21-jdk-alpine AS builder
 WORKDIR /workspace
 
 COPY mvnw pom.xml ./
+COPY apilink-core/pom.xml ./apilink-core/pom.xml
+COPY apilink-server/pom.xml ./apilink-server/pom.xml
 COPY .mvn ./.mvn
 RUN chmod +x mvnw && ./mvnw -B dependency:go-offline
 
-COPY src ./src
-RUN ./mvnw -B package -DskipTests \
-    && find /workspace/target -maxdepth 1 -name 'api-link-*.jar' ! -name '*-plain.jar' -exec cp {} /workspace/app.jar \;
+COPY apilink-core/src ./apilink-core/src
+COPY apilink-server/src ./apilink-server/src
+RUN ./mvnw -B -pl apilink-server -am package -DskipTests \
+    && find /workspace/apilink-server/target -maxdepth 1 -name 'apilink-server-*.jar' ! -name '*-plain.jar' -exec cp {} /workspace/app.jar \;
 
 FROM eclipse-temurin:21-jre-alpine AS runtime
 RUN addgroup -S apilink && adduser -S -G apilink apilink

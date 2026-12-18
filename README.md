@@ -1,10 +1,10 @@
 # ApiLink
 
-**ApiLink** (`org.arrowcast:api-link`, package `org.arrowcast.apilink`) is a self-hosted **MCP Security Gateway** for **OpenAPI 3.0 / 3.1** APIs.
+**ApiLink** (`io.github.agrosu:apilink-core` & `apilink-server`, package `io.github.agrosu.apilink`) is a self-hosted **MCP Security Gateway** for **OpenAPI 3.0 / 3.1** APIs.
 
 Put ApiLink in front of your REST APIs so AI agents / MCP clients (which own their own LLM keys) can call approved endpoints safely. ApiLink compiles local, SHA-256-pinned OpenAPI specs into MCP tools while keeping API keys, OAuth 2.0 tokens, and sensitive fields out of the model's reach—enforcing JSON Schema input validation, SSRF host pinning, per-service read/write rate limits, PII redaction, and structured ECS audit logs.
 
-> **Status:** `v0.3.0-SNAPSHOT` — includes the v0.2 OpenAPI/security baseline plus v0.3 in-app proactive OAuth 2.0 token refresh with PostgreSQL row leasing. `DELETE` operations are banned at boot, and `POST`/`PUT`/`PATCH` tools require explicit opt-in via `expose.enabled-write-tools`.
+> **Status:** `v0.4.0-SNAPSHOT` — multi-module Maven build (`apilink-core` plain library JAR published to GitHub Packages + `apilink-server` standalone runnable gateway) with the v0.3 proactive OAuth 2.0 refresh baseline. `DELETE` operations are banned at boot, and `POST`/`PUT`/`PATCH` tools require explicit opt-in via `expose.enabled-write-tools`.
 
 ---
 
@@ -30,7 +30,7 @@ sha256sum ./my-api.json
 
 ### 2. Create a minimal `local-services.yaml`
 
-Only the required fields are shown below (all defaults live in [`src/main/resources/application.yaml`](./src/main/resources/application.yaml)):
+Only the required fields are shown below (all defaults live in [`src/main/resources/application.yaml`](./apilink-server/src/main/resources/application.yaml)):
 
 ```yaml
 apilink:
@@ -58,7 +58,7 @@ export APILINK_MCP_TOKEN="$(openssl rand -hex 24)"
 export APILINK_ADMIN_TOKEN="$(openssl rand -hex 24)"
 export MY_API_KEY="your-upstream-api-key"
 
-./mvnw spring-boot:run \
+./mvnw -pl apilink-server spring-boot:run \
   -Dspring-boot.run.arguments="--spring.config.additional-location=file:./local-services.yaml"
 ```
 
@@ -91,7 +91,7 @@ If you want to try user-delegated `oauth2-authorization-code` with PostgreSQL to
 docker compose up -d postgres
 
 # 2. Start ApiLink under the local profile
-./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+./mvnw -pl apilink-server spring-boot:run -Dspring-boot.run.profiles=local
 ```
 
 Then start an OAuth link flow, complete consent, and call a tool:
@@ -120,7 +120,7 @@ For connecting MCP clients (Claude Desktop, Cursor, etc.), key rotation, unlinki
 
 ## Minimal Configuration Patterns (`apilink.*`)
 
-Configuration uses strict binding (`ignoreUnknownFields = false`). Keep defaults out of your override file—see [`src/main/resources/application.yaml`](./src/main/resources/application.yaml) for all default values (`defaults.*`, `pii-redaction.*`, `rate-limit.*`, `background-refresh.*`).
+Configuration uses strict binding (`ignoreUnknownFields = false`). Keep defaults out of your override file—see [`src/main/resources/application.yaml`](./apilink-server/src/main/resources/application.yaml) for all default values (`defaults.*`, `pii-redaction.*`, `rate-limit.*`, `background-refresh.*`).
 
 ### M2M OAuth 2.0 (`oauth2-client-credentials`, Zero DB)
 
@@ -185,7 +185,7 @@ flowchart LR
     Client["MCP Client / Agent<br/>(owns LLM keys)"] -->|"POST/OPTIONS /mcp (Bearer + Guard)"| MCP["Stateless MCP Adapter<br/>(Spring AI 2.1 WebMVC)"]
     Admin["Operator / CI"] -->|"/admin/services<br/>/admin/oauth/** (start, status, unlink, rotate-keys)"| AdminCtrl["Admin Introspection & OAuth Lifecycle<br/>(Browser-Bound PKCE)"]
 
-    subgraph Gateway["ApiLink Gateway (org.arrowcast.apilink)"]
+    subgraph Gateway["ApiLink Gateway (io.github.agrosu.apilink)"]
         Pipe["ToolInvocationPipeline<br/>(Policy -> Schema -> RateLimit -> Project -> Truncate -> RE2J Redact -> Audit)"]
         Creds["CompositeCredentialProvider<br/>(static-header, client-credentials, or OAuth2TokenCoordinator)"]
         Conn["OpenApiConnector<br/>(Jackson 3 Compiler + SSRF HttpClient 5)"]
@@ -219,7 +219,7 @@ flowchart LR
 
 # Build executable JAR and run bootless config/OpenAPI validation (no DB or free ports required)
 ./mvnw -DskipTests clean package
-java -jar target/api-link-0.3.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true
+java -jar apilink-server/target/apilink-server-0.4.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true
 ```
 
 ---
@@ -231,8 +231,49 @@ java -jar target/api-link-0.3.0-SNAPSHOT.jar --spring.profiles.active=local --ap
 | **[ApiLink v0.1](./docs/designs/apilink-v0.1.md)** | 2026-11-29 | ag | `mcp`, `oauth`, `connector.openapi`, `gateway`, `http`, `security`, `config`, `spi` | Core v0.1 stateless MCP proxy and conditional PostgreSQL OAuth 2.0 Token Vault. |
 | **[ApiLink v0.2](./docs/designs/apilink-v0.2.md)** | 2026-12-17 | ag | `oauth`, `admin`, `connector.openapi`, `gateway`, `security`, `config`, `http` | Zero-DB `oauth2-client-credentials`, admin lifecycle APIs, OpenAPI `JsonMapper` + aliases + projections, opt-in CORS, and bootless validation. |
 | **[ApiLink v0.3](./docs/designs/apilink-v0.3.md)** | 2026-12-18 | ag | `oauth`, `config`, `gateway` | In-app proactive OAuth 2.0 background token refresh with PostgreSQL row leasing, `invalid_client` resilience, and `SmartLifecycle` drain. |
+| **[ApiLink v0.4](./docs/designs/apilink-v0.4.md)** | 2026-12-18 | agrosu | `apilink-core`, `apilink-server`, `spi`, `mcp`, `ci` | Namespace migration (`io.github.agrosu`), two-module split, DB-agnostic `TokenVault` SPI, flattened standalone POM, and GitHub Packages publishing. |
+
+---
+
+## Consuming `apilink-core` via GitHub Packages
+
+Downstream Spring Boot 4.2 + Java 21 applications can import the lightweight, DB-free `apilink-core` library JAR (no PostgreSQL, JDBC, Flyway, Spring Security, or auto-configuration):
+
+```xml
+<repositories>
+  <repository>
+    <id>github</id>
+    <url>https://maven.pkg.github.com/agrosu/ApiLink</url>
+  </repository>
+</repositories>
+
+<dependencies>
+  <dependency>
+    <groupId>io.github.agrosu</groupId>
+    <artifactId>apilink-core</artifactId>
+    <version>0.4.0</version>
+  </dependency>
+</dependencies>
+```
+
+GitHub Packages requires authentication even for public packages (`GITHUB_TOKEN` in Actions, a `read:packages` PAT in `~/.m2/settings.xml` locally, or a Docker BuildKit secret `--mount=type=secret,id=maven_settings,target=/root/.m2/settings.xml` in container builds). Declare `org.springframework.ai:spring-ai-starter-mcp-server-webmvc` explicitly if you also extend `McpToolRegistrationConfig`.
+
+For full consumer wiring (`ApiLinkCoreConfiguration`, `TokenVault`, optional `MeterRegistry`) and local snapshot development (`./mvnw -B -pl apilink-core install -DskipTests` → `0.4.0-SNAPSHOT`), see [`apilink-core/README.md`](./apilink-core/README.md).
+
+## Releasing
+
+1. Confirm `main` is green in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) (`./mvnw -B -Dmaven.compiler.showDeprecation=true verify`).
+2. Create and push a unique SemVer tag matching `v*.*.*`:
+   ```bash
+   git tag v0.4.0
+   git push origin v0.4.0
+   ```
+3. Monitor [`.github/workflows/publish-package.yml`](./.github/workflows/publish-package.yml) — it sets the version from the tag, verifies both modules, and publishes only `io.github.agrosu:apilink-core` to GitHub Packages (`apilink-parent` and `apilink-server` skip deploy). GitHub Packages versions are immutable: a re-pushed tag fails with HTTP 409, so bump the version for any fix.
+4. Pin downstream applications to the exact released version (e.g., `0.4.0`).
 
 - **[`docs/local-quickstart.md`](./docs/local-quickstart.md)** — Detailed local setup, MCP/HTTP client integration, and OAuth walkthroughs.
+- **[`apilink-core/README.md`](./apilink-core/README.md)** — Library interface, minimal consumer wiring, and local `-SNAPSHOT` workflow.
+- **[`apilink-server/README.md`](./apilink-server/README.md)** — Standalone server modules, database migrations, and local/Docker run commands.
 - **[`AGENTS.md`](./AGENTS.md)** — Agent onboarding, quick commands, and non-negotiables.
 - **[`skills/api-link/SKILL.md`](./skills/api-link/SKILL.md)** — Engineering baseline, security guardrails, and pre-PR checklist.
 
