@@ -42,7 +42,7 @@ Always use the included Maven Wrapper (`./mvnw`) so builds stay reproducible acr
 
 # Package executable JAR and run bootless dry-run validation
 ./mvnw clean package
-java -jar target/api-link-0.2.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true
+java -jar target/api-link-0.3.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true
 
 # Start locally with PostgreSQL (docker compose up -d postgres) + LocalMockUpstreamServer
 ./mvnw spring-boot:run -Dspring-boot.run.profiles=local

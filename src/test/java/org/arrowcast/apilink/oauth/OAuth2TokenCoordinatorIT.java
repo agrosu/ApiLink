@@ -236,7 +236,7 @@ class OAuth2TokenCoordinatorIT {
                     "refresh-fresh-from-peer-v1".getBytes(StandardCharsets.UTF_8),
                     AesGcmKeyRingTokenCipher.refreshTokenAad("default", "shop")
             );
-            boolean peerSaved = tokenVault.saveRefreshedToken(new OAuthTokenRecord(
+            tokenVault.upsertInitialToken(new OAuthTokenRecord(
                     "default",
                     "shop",
                     OAuthTokenRecord.Status.ACTIVE,
@@ -252,8 +252,7 @@ class OAuth2TokenCoordinatorIT {
                     null,
                     1L,
                     Instant.now()
-            ), 0L);
-            assertThat(peerSaved).isTrue();
+            ));
 
             // Worker receives invalid_grant, CAS markReauthRequired(..., 0L) returns false, re-reads fresh v1 token
             CredentialProvider.ResolvedCredential resolved = inFlight.get(5, TimeUnit.SECONDS);

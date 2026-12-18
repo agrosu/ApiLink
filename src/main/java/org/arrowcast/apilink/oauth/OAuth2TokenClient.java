@@ -47,10 +47,11 @@ public class OAuth2TokenClient {
 
     private static final Pattern TOKEN_TYPE_PATTERN = Pattern.compile("^[!#$%&'*+\\-.^_`|~0-9a-zA-Z]{1,32}$");
 
+    // Only a rejected grant is a dead connection. invalid_client / unauthorized_client mean the
+    // gateway's own client configuration is wrong (rotated secret, wrong client-auth-method); the
+    // stored grant is usually still valid, so they are classified as client-config errors below.
     private static final Set<String> PERMANENT_REAUTH_ERRORS = Set.of(
-            "invalid_grant",
-            "invalid_client",
-            "unauthorized_client"
+            "invalid_grant"
     );
     private static final Set<String> PERMANENT_CLIENT_CONFIG_ERRORS = Set.of(
             "invalid_client",

@@ -9,6 +9,7 @@ import javax.sql.DataSource;
 
 import io.modelcontextprotocol.server.McpStatelessServerFeatures;
 import io.modelcontextprotocol.spec.McpSchema;
+import org.arrowcast.apilink.oauth.OAuth2BackgroundRefreshScheduler;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -125,6 +126,9 @@ class ApiLinkContextLoadIT {
         ObjectProvider<JdbcClient> jdbcClientProvider;
 
         @Autowired
+        ObjectProvider<OAuth2BackgroundRefreshScheduler> backgroundRefreshSchedulerProvider;
+
+        @Autowired
         Environment environment;
 
         @Test
@@ -132,6 +136,7 @@ class ApiLinkContextLoadIT {
             assertThat(dataSourceProvider.getIfAvailable()).isNull();
             assertThat(flywayProvider.getIfAvailable()).isNull();
             assertThat(jdbcClientProvider.getIfAvailable()).isNull();
+            assertThat(backgroundRefreshSchedulerProvider.getIfAvailable()).isNull();
             assertThat(environment.getProperty("management.endpoint.health.group.readiness.include"))
                     .isEqualTo("readinessState");
 
@@ -217,6 +222,9 @@ class ApiLinkContextLoadIT {
         ObjectProvider<Flyway> flywayProvider;
 
         @Autowired
+        ObjectProvider<OAuth2BackgroundRefreshScheduler> backgroundRefreshSchedulerProvider;
+
+        @Autowired
         JdbcClient jdbcClient;
 
         @Autowired
@@ -226,6 +234,7 @@ class ApiLinkContextLoadIT {
         void migratesOAuthVaultTablesUpdatesReadinessGroupAndServesStatelessMcpToolsList() {
             assertThat(dataSourceProvider.getIfAvailable()).isNotNull();
             assertThat(flywayProvider.getIfAvailable()).isNotNull();
+            assertThat(backgroundRefreshSchedulerProvider.getIfAvailable()).isNotNull();
             assertThat(environment.getProperty("management.endpoint.health.group.readiness.include"))
                     .isEqualTo("readinessState,db");
 

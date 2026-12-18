@@ -12,8 +12,8 @@ Guide for AI coding agents working in the **ApiLink** repository (`org.arrowcast
 ```bash
 ./mvnw verify          # Run unit & Testcontainers integration tests
 ./mvnw spring-boot:run -Dspring-boot.run.profiles=local # Start locally (with docker compose postgres)
-./mvnw clean package   # Build executable JAR (target/api-link-0.2.0-SNAPSHOT.jar)
-java -jar target/api-link-0.2.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true # Bootless dry-run validation
+./mvnw clean package   # Build executable JAR (target/api-link-0.3.0-SNAPSHOT.jar)
+java -jar target/api-link-0.3.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true # Bootless dry-run validation
 ```
 
 ## Non-Negotiables
