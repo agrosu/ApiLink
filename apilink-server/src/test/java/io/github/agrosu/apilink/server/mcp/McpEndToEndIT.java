@@ -3,11 +3,13 @@ package io.github.agrosu.apilink.server.mcp;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
+import ch.qos.logback.core.AppenderBase;
 import io.github.agrosu.apilink.server.ApiLinkApplication;
 import io.github.agrosu.apilink.gateway.AuditLogger;
 import io.github.agrosu.apilink.server.oauth.JdbcTokenVault;
@@ -339,7 +341,7 @@ class McpEndToEndIT {
 		seedActiveShopToken("shop-write-token");
 
 		Logger auditLog = (Logger) LoggerFactory.getLogger(AuditLogger.class);
-		ListAppender<ILoggingEvent> appender = new ListAppender<>();
+		CapturingAppender appender = new CapturingAppender();
 		appender.start();
 		auditLog.addAppender(appender);
 
@@ -359,9 +361,9 @@ class McpEndToEndIT {
 			JsonNode thirdError = assertToolError(third, "RATE_LIMITED", true);
 			assertThat(thirdError.path("retryAfterSeconds").longValue()).isGreaterThanOrEqualTo(1L);
 
-			assertThat(appender.list).anyMatch(e -> e.getFormattedMessage().contains("Tool execution attempt"));
-			assertThat(appender.list).anyMatch(e -> e.getFormattedMessage().contains("Tool execution completed"));
-			assertThat(appender.list).anyMatch(e -> e.getFormattedMessage().contains("Tool invocation denied"));
+			assertThat(appender.messages()).anyMatch(msg -> msg.contains("Tool execution attempt"));
+			assertThat(appender.messages()).anyMatch(msg -> msg.contains("Tool execution completed"));
+			assertThat(appender.messages()).anyMatch(msg -> msg.contains("Tool invocation denied"));
 		}
 		finally {
 			auditLog.detachAppender(appender);
@@ -374,13 +376,15 @@ class McpEndToEndIT {
 
 		// 1. Unknown/disabled tool triggers McpAuditFilter TOOL_DENIED
 		Logger auditLog = (Logger) LoggerFactory.getLogger(AuditLogger.class);
-		ListAppender<ILoggingEvent> appender = new ListAppender<>();
+		CapturingAppender appender = new CapturingAppender();
 		appender.start();
 		auditLog.addAppender(appender);
 		try {
-			postMcp(MCP_TOKEN, null, Map.of("jsonrpc", "2.0", "id", "unk-1", "method", "tools/call", "params",
-					Map.of("name", "shop__deleteOrder", "arguments", Map.of("path", Map.of("orderId", "1")))));
-			assertThat(appender.list).anyMatch(e -> e.getFormattedMessage().contains("Tool invocation denied"));
+			ResponseEntity<String> unknownRes = postMcp(MCP_TOKEN, null,
+					Map.of("jsonrpc", "2.0", "id", "unk-1", "method", "tools/call", "params",
+							Map.of("name", "shop__deleteOrder", "arguments", Map.of("path", Map.of("orderId", "1")))));
+			assertThat(unknownRes.getStatusCode().value()).isEqualTo(200);
+			assertThat(appender.messages()).anyMatch(msg -> msg.contains("Tool invocation denied"));
 		}
 		finally {
 			auditLog.detachAppender(appender);
@@ -497,6 +501,21 @@ class McpEndToEndIT {
 			.exchange((req, res) -> ResponseEntity.status(res.getStatusCode().value())
 				.headers(res.getHeaders())
 				.body(new String(res.getBody().readAllBytes(), StandardCharsets.UTF_8)));
+	}
+
+	private static final class CapturingAppender extends AppenderBase<ILoggingEvent> {
+
+		private final List<String> messages = new CopyOnWriteArrayList<>();
+
+		@Override
+		protected void append(ILoggingEvent eventObject) {
+			messages.add(eventObject.getFormattedMessage());
+		}
+
+		List<String> messages() {
+			return List.copyOf(messages);
+		}
+
 	}
 
 }

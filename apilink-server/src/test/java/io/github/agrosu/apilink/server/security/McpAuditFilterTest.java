@@ -26,15 +26,23 @@ class McpAuditFilterTest {
 		MockHttpServletRequest unknownReq = new MockHttpServletRequest("POST", "/mcp");
 		unknownReq.setAttribute(McpRequestAttributes.ATTR_MCP_METHOD, "tools/call");
 		unknownReq.setAttribute(McpRequestAttributes.ATTR_MCP_TOOL_NAME, "shop__evil");
-		filter.doFilter(unknownReq, new MockHttpServletResponse(), (r, s) -> {
-		});
+		filter.doFilter(unknownReq, new MockHttpServletResponse(),
+				(r, s) -> assertThat(registry.get(AuditLogger.METRIC_TOOL_CALLS)
+					.tag("tool", "_unknown")
+					.tag("outcome", "UNKNOWN_TOOL")
+					.counter()
+					.count()).isEqualTo(1.0));
 
 		MockHttpServletRequest blankReq = new MockHttpServletRequest("POST", "/mcp");
 		blankReq.setAttribute(McpRequestAttributes.ATTR_MCP_METHOD, "tools/call");
 		blankReq.setAttribute(McpRequestAttributes.ATTR_CORRELATION_ID, "corr-1");
 		blankReq.setAttribute(McpRequestAttributes.ATTR_MCP_REQUEST_ID, "rpc-1");
-		filter.doFilter(blankReq, new MockHttpServletResponse(), (r, s) -> {
-		});
+		filter.doFilter(blankReq, new MockHttpServletResponse(),
+				(r, s) -> assertThat(registry.get(AuditLogger.METRIC_TOOL_CALLS)
+					.tag("tool", "_unknown")
+					.tag("outcome", "UNKNOWN_TOOL")
+					.counter()
+					.count()).isEqualTo(2.0));
 
 		assertThat(registry.get(AuditLogger.METRIC_TOOL_CALLS)
 			.tag("tool", "_unknown")
