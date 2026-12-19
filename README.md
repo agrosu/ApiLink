@@ -180,27 +180,9 @@ apilink:
 
 ## Architecture & Guardrails
 
-```mermaid
-flowchart LR
-    Client["MCP Client / Agent<br/>(owns LLM keys)"] -->|"POST/OPTIONS /mcp (Bearer + Guard)"| MCP["Stateless MCP Adapter<br/>(Spring AI 2.1 WebMVC)"]
-    Admin["Operator / CI"] -->|"/admin/services<br/>/admin/oauth/** (start, status, unlink, rotate-keys)"| AdminCtrl["Admin Introspection & OAuth Lifecycle<br/>(Browser-Bound PKCE)"]
+![Hand-drawn architecture diagram of ApiLink showing the MCP request and safe response paths, upstream OpenAPI service, credential options, and the optional OAuth token vault.](./docs/images/apilink-architecture.svg)
 
-    subgraph Gateway["ApiLink Gateway (io.github.agrosu.apilink)"]
-        Pipe["ToolInvocationPipeline<br/>(Policy -> Schema -> RateLimit -> Project -> Truncate -> RE2J Redact -> Audit)"]
-        Creds["CompositeCredentialProvider<br/>(static-header, client-credentials, or OAuth2TokenCoordinator)"]
-        Conn["OpenApiConnector<br/>(Jackson 3 Compiler + SSRF HttpClient 5)"]
-        Bg["OAuth2BackgroundRefreshScheduler<br/>(PostgreSQL Row Lease)"]
-    end
-
-    MCP --> Pipe --> Creds
-    Pipe --> Conn
-    Bg --> Creds
-    AdminCtrl --> Vault[("PostgreSQL 16 Token Vault<br/>AES-256-GCM + Flyway V1–V3<br/>(Conditional: apilink.oauth.enabled=true)")]
-    Creds --> Vault
-    Conn -->|"HTTPS + AllowedHosts + 1 MiB Cap"| API["External OpenAPI 3.x Service"]
-    AdminCtrl -->|"Dedicated OAuth HttpClient 5"| IdP["Upstream OAuth 2.0 IdP"]
-    Creds -->|"Dedicated OAuth HttpClient 5"| IdP
-```
+An MCP request is authenticated and checked before the OpenAPI connector calls the upstream service. Responses return through projection, truncation, and PII redaction; upstream credentials can be static headers or OAuth, while the PostgreSQL token vault and background refresh are optional.
 
 - **Zero-DB vs. Vaulted Mode:** With `apilink.oauth.enabled=false` (default), `OAuthAutoConfigurationImportFilter` disables JDBC, DataSource, Flyway, and the background refresh scheduler. With `enabled=true`, Flyway runs `V1`–`V3` and activates AES-256-GCM token storage plus multi-instance proactive token refresh.
 - **SSRF & Payload Hardening:** Enforces `allowed-hosts` + DNS IP validation (`SsrfValidatingDnsResolver`), disables redirects/auto-retries/auto-decompression, caps upstream reads at 1 MiB, validates arguments against OpenAPI JSON Schemas, and runs structural truncation before Google RE2J PII redaction.
@@ -222,6 +204,10 @@ flowchart LR
 java -jar apilink-server/target/apilink-server-0.4.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true
 ```
 
+## Secret Scanning
+
+The [secret scan workflow](./.github/workflows/secret-scan.yml) checks Git history on pushes, pull requests, and manual runs. Findings fail the workflow, and secret values are redacted from its logs. The [Gitleaks ignore list](./.gitleaksignore) contains only exact fingerprints for verified local-demo/test fixtures and heuristic matches, not broad rule or path exclusions. If a finding is reported, revoke or rotate the credential immediately and assess whether the affected history must be removed; do not dismiss a finding without confirming it is not a real credential.
+
 ---
 
 ## Design Documents & Developer Guides
@@ -231,7 +217,7 @@ java -jar apilink-server/target/apilink-server-0.4.0-SNAPSHOT.jar --spring.profi
 | **[ApiLink v0.1](./docs/designs/apilink-v0.1.md)** | 2026-11-29 | ag | `mcp`, `oauth`, `connector.openapi`, `gateway`, `http`, `security`, `config`, `spi` | Core v0.1 stateless MCP proxy and conditional PostgreSQL OAuth 2.0 Token Vault. |
 | **[ApiLink v0.2](./docs/designs/apilink-v0.2.md)** | 2026-12-17 | ag | `oauth`, `admin`, `connector.openapi`, `gateway`, `security`, `config`, `http` | Zero-DB `oauth2-client-credentials`, admin lifecycle APIs, OpenAPI `JsonMapper` + aliases + projections, opt-in CORS, and bootless validation. |
 | **[ApiLink v0.3](./docs/designs/apilink-v0.3.md)** | 2026-12-18 | ag | `oauth`, `config`, `gateway` | In-app proactive OAuth 2.0 background token refresh with PostgreSQL row leasing, `invalid_client` resilience, and `SmartLifecycle` drain. |
-| **[ApiLink v0.4](./docs/designs/apilink-v0.4.md)** | 2026-12-18 | agrosu | `apilink-core`, `apilink-server`, `spi`, `mcp`, `ci` | Namespace migration (`io.github.agrosu`), two-module split, DB-agnostic `TokenVault` SPI, flattened standalone POM, and GitHub Packages publishing. |
+| **[ApiLink v0.4](./docs/designs/apilink-v0.4.md)** | 2026-12-18 | ag | `apilink-core`, `apilink-server`, `spi`, `mcp`, `ci` | Namespace migration (`io.github.agrosu`), two-module split, DB-agnostic `TokenVault` SPI, flattened standalone POM, and GitHub Packages publishing. |
 
 ---
 
