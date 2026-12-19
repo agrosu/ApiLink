@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1220" viewBox="0 0 1600 1220" role="img" aria-labelledby="title description">
+  <title id="title">ApiLink architecture</title>
+  <desc id="description">A colored-pencil style architecture diagram. MCP requests flow through ApiLink authentication and request checks to an OpenAPI service. Responses return through projection, truncation, and PII redaction. Service credentials can use static headers or OAuth. OAuth administration, token refresh, and an encrypted PostgreSQL token vault are optional.</desc>
+  <defs>
+    <marker id="arrow-blue" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth"><path d="M1 1 L10 6 L1 11" fill="none" stroke="#527da4" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></marker>
+    <marker id="arrow-green" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth"><path d="M1 1 L10 6 L1 11" fill="none" stroke="#46806d" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></marker>
+    <marker id="arrow-purple" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth"><path d="M1 1 L10 6 L1 11" fill="none" stroke="#88709a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #293744; }
+      .title { font-size: 39px; font-weight: 700; }
+      .subtitle { font-size: 21px; fill: #566a79; }
+      .section { font-size: 24px; font-weight: 700; }
+      .heading { font-size: 22px; font-weight: 700; }
+      .body { font-size: 18px; }
+      .small { font-size: 16px; fill: #566a79; }
+      .card { stroke-width: 3; stroke-linejoin: round; }
+      .connector { fill: none; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+      .sketch { fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; opacity: .48; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1600" height="1220" fill="#fffdf8"/>
+  <path d="M58 108 C330 101 593 110 827 105 S1270 109 1540 103" class="sketch" stroke="#d7cba9"/>
+  <text x="64" y="67" class="title">ApiLink</text>
+  <text x="220" y="67" class="subtitle">A self-hosted MCP security gateway for OpenAPI services</text>
+
+  <text x="64" y="153" class="section">1. Request in · checked before it reaches your service</text>
+
+  <!-- Client -->
+  <path d="M62 254 Q62 244 73 244 L267 246 Q280 247 279 260 L276 405 Q275 417 263 417 L72 415 Q60 414 61 402 Z" fill="#e9f2fb" stroke="#6489ae" class="card"/>
+  <path d="M72 253 Q166 248 269 254 M68 406 Q173 413 269 407" class="sketch" stroke="#6489ae"/>
+  <circle cx="101" cy="286" r="17" fill="#d5e5f3" stroke="#6489ae" stroke-width="2.5"/>
+  <path d="M78 329 Q81 306 101 306 Q121 306 124 329 M93 286 Q101 295 109 286" fill="none" stroke="#527da4" stroke-width="3" stroke-linecap="round"/>
+  <text x="139" y="292" class="heading">MCP client</text>
+  <text x="83" y="359" class="body">Agent or application</text>
+  <text x="83" y="386" class="small">Calls tools over MCP</text>
+
+  <!-- Gateway boundary -->
+  <path d="M327 194 Q328 181 343 182 L1267 184 Q1280 185 1280 199 L1277 678 Q1276 691 1262 691 L342 688 Q328 687 328 673 Z" fill="#fffaf0" stroke="#d39b55" class="card"/>
+  <path d="M340 197 Q800 190 1265 198 M340 676 Q810 685 1264 677" class="sketch" stroke="#d39b55"/>
+  <text x="360" y="225" class="heading">ApiLink gateway</text>
+  <text x="575" y="225" class="small">Stateless by default · service policy is configured per OpenAPI API</text>
+
+  <!-- Main components -->
+  <path d="M358 274 Q360 263 372 264 L544 266 Q556 267 555 279 L553 411 Q552 422 541 422 L370 420 Q358 419 359 407 Z" fill="#f2eafb" stroke="#9076a3" class="card"/>
+  <path d="M369 275 Q453 270 544 276 M369 408 Q452 414 543 409" class="sketch" stroke="#9076a3"/>
+  <text x="382" y="307" class="heading">MCP adapter</text>
+  <text x="382" y="341" class="body">Bearer authentication</text>
+  <text x="382" y="371" class="body">Tool request / result</text>
+  <text x="382" y="399" class="small">Spring AI · WebMVC</text>
+
+  <path d="M616 274 Q617 263 630 264 L824 266 Q836 267 835 279 L833 411 Q832 422 820 422 L628 420 Q616 419 617 407 Z" fill="#fff0d9" stroke="#cf9b52" class="card"/>
+  <path d="M628 275 Q721 270 824 276 M628 408 Q723 414 823 409" class="sketch" stroke="#cf9b52"/>
+  <text x="640" y="307" class="heading">Request checks</text>
+  <text x="640" y="341" class="body">Policy + JSON Schema</text>
+  <text x="640" y="371" class="body">Rate limits + write opt-in</text>
+  <text x="640" y="399" class="small">Invalid calls fail closed</text>
+
+  <path d="M898 274 Q900 263 913 264 L1213 266 Q1225 267 1224 279 L1222 411 Q1221 422 1209 422 L910 420 Q898 419 899 407 Z" fill="#e6f3eb" stroke="#6e9a7c" class="card"/>
+  <path d="M911 275 Q1055 270 1213 276 M910 408 Q1057 414 1212 409" class="sketch" stroke="#6e9a7c"/>
+  <text x="923" y="307" class="heading">OpenAPI connector</text>
+  <text x="923" y="341" class="body">Operation mapping + HTTP</text>
+  <text x="923" y="371" class="body">Allowed-host / SSRF checks</text>
+  <text x="923" y="399" class="small">Bounded response reads</text>
+
+  <!-- Request direction -->
+  <path d="M280 336 C307 334 329 334 357 336" class="connector" stroke="#527da4" marker-end="url(#arrow-blue)"/>
+  <text x="281" y="310" class="small">MCP + bearer</text>
+  <path d="M558 337 C577 335 593 335 613 337" class="connector" stroke="#527da4" marker-end="url(#arrow-blue)"/>
+  <path d="M838 337 C859 335 876 335 895 337" class="connector" stroke="#527da4" marker-end="url(#arrow-blue)"/>
+  <path d="M1227 337 C1253 335 1277 335 1306 337" class="connector" stroke="#527da4" marker-end="url(#arrow-blue)"/>
+  <text x="1230" y="310" class="small">HTTPS</text>
+
+  <!-- Upstream service -->
+  <path d="M1321 254 Q1322 243 1335 244 L1534 246 Q1547 247 1546 260 L1544 403 Q1543 415 1531 415 L1333 413 Q1321 412 1322 400 Z" fill="#e9f2fb" stroke="#6489ae" class="card"/>
+  <path d="M1333 255 Q1430 250 1534 256 M1332 401 Q1430 408 1533 402" class="sketch" stroke="#6489ae"/>
+  <path d="M1360 290 L1380 276 L1400 290 L1400 318 L1380 332 L1360 318 Z M1380 276 L1380 303 L1400 318 M1380 303 L1360 318" fill="none" stroke="#527da4" stroke-width="2.5" stroke-linejoin="round"/>
+  <text x="1413" y="293" class="heading">Your API</text>
+  <text x="1345" y="361" class="body">OpenAPI 3.x service</text>
+  <text x="1345" y="390" class="small">Trusted host allowlist</text>
+
+  <!-- Response return path -->
+  <text x="64" y="493" class="section">2. Safe response back to the client</text>
+  <path d="M1320 447 L1320 530 L1160 530" class="connector" stroke="#46806d" marker-end="url(#arrow-green)"/>
+  <path d="M1321 431 L1321 447" class="connector" stroke="#46806d"/>
+  <text x="1212" y="473" class="small">Upstream response</text>
+
+  <path d="M556 468 Q558 457 571 458 L1151 460 Q1163 461 1162 473 L1160 575 Q1159 587 1147 587 L568 585 Q556 584 557 572 Z" fill="#e7f3eb" stroke="#6e9a7c" class="card"/>
+  <path d="M568 469 Q849 463 1151 470 M568 573 Q855 581 1150 575" class="sketch" stroke="#6e9a7c"/>
+  <text x="584" y="497" class="heading">Response safety in the pipeline</text>
+  <text x="584" y="532" class="body">Project fields</text>
+  <path d="M711 527 L751 527" class="connector" stroke="#46806d" marker-end="url(#arrow-green)"/>
+  <text x="767" y="532" class="body">Truncate structure</text>
+  <path d="M925 527 L966 527" class="connector" stroke="#46806d" marker-end="url(#arrow-green)"/>
+  <text x="983" y="532" class="body">Redact PII</text>
+  <text x="584" y="563" class="small">Successful JSON is truncated before redaction; error bodies are bounded and scrubbed.</text>
+  <path d="M556 546 L320 546 L320 440 Q320 420 300 420 L200 420 L200 416" class="connector" stroke="#46806d" marker-end="url(#arrow-green)"/>
+  <text x="340" y="519" class="small">Sanitized MCP result</text>
+
+  <!-- Credential options -->
+  <path d="M349 609 Q351 599 362 600 L1215 602 Q1227 603 1226 614 L1224 653 Q1223 663 1211 663 L360 661 Q348 660 349 649 Z" fill="#f6f0e2" stroke="#b29362" stroke-width="2.4"/>
+  <text x="370" y="635" class="small" font-weight="700">UPSTREAM CREDENTIALS</text>
+  <text x="603" y="635" class="body">Static headers</text>
+  <circle cx="739" cy="630" r="4" fill="#b29362"/>
+  <text x="760" y="635" class="body">OAuth client credentials</text>
+  <circle cx="1019" cy="630" r="4" fill="#b29362"/>
+  <text x="1040" y="635" class="body">Vaulted OAuth</text>
+  <path d="M350 680 C585 687 986 684 1224 679" class="sketch" stroke="#d39b55"/>
+
+  <!-- Optional OAuth area -->
+  <path d="M62 750 Q63 738 77 739 L1529 741 Q1542 742 1541 756 L1538 1142 Q1537 1154 1524 1154 L75 1152 Q62 1151 63 1138 Z" fill="#f5f0f8" stroke="#9076a3" class="card"/>
+  <path d="M76 754 Q788 746 1528 755 M75 1139 Q800 1148 1526 1141" class="sketch" stroke="#9076a3"/>
+  <text x="94" y="791" class="section">Optional OAuth lifecycle</text>
+  <path d="M467 777 Q727 769 1069 778" class="sketch" stroke="#9076a3"/>
+  <text x="1090" y="790" class="body" fill="#725d84">Opt-in · no database in default mode</text>
+
+  <!-- Operator -->
+  <path d="M96 881 Q98 871 110 872 L296 874 Q308 875 307 887 L305 1024 Q304 1036 292 1036 L108 1034 Q96 1033 97 1021 Z" fill="#fff0d9" stroke="#cf9b52" class="card"/>
+  <path d="M108 883 Q201 878 296 884 M107 1022 Q205 1029 294 1023" class="sketch" stroke="#cf9b52"/>
+  <text x="126" y="919" class="heading">Operator / CI</text>
+  <text x="126" y="955" class="body">Admin API</text>
+  <text x="126" y="984" class="body">PKCE browser flow</text>
+  <text x="126" y="1014" class="small">Link · status · unlink</text>
+
+  <!-- Coordinator -->
+  <path d="M410 853 Q411 842 424 843 L724 845 Q736 846 735 858 L733 1040 Q732 1052 720 1052 L422 1050 Q410 1049 411 1037 Z" fill="#e9f2fb" stroke="#6489ae" class="card"/>
+  <path d="M423 855 Q565 849 724 856 M422 1038 Q565 1045 722 1039" class="sketch" stroke="#6489ae"/>
+  <text x="440" y="886" class="heading">OAuth coordinator</text>
+  <text x="440" y="922" class="body">Setup + token exchange</text>
+  <text x="440" y="952" class="body">Refresh and re-auth state</text>
+  <text x="440" y="982" class="body">Background refresh (when enabled)</text>
+  <text x="440" y="1020" class="small">Dedicated OAuth HTTP client</text>
+
+  <!-- IdP -->
+  <path d="M864 881 Q865 870 878 871 L1076 873 Q1088 874 1087 886 L1085 1023 Q1084 1035 1072 1035 L876 1033 Q864 1032 865 1020 Z" fill="#e6f3eb" stroke="#6e9a7c" class="card"/>
+  <path d="M877 883 Q972 877 1076 884 M876 1021 Q973 1028 1074 1022" class="sketch" stroke="#6e9a7c"/>
+  <text x="895" y="918" class="heading">Identity provider</text>
+  <text x="895" y="954" class="body">OAuth 2.0 issuer</text>
+  <text x="895" y="984" class="body">Issues / refreshes tokens</text>
+  <text x="895" y="1014" class="small">External service</text>
+
+  <!-- Vault -->
+  <path d="M1201 881 Q1202 870 1215 871 L1485 873 Q1497 874 1496 886 L1494 1023 Q1493 1035 1481 1035 L1213 1033 Q1201 1032 1202 1020 Z" fill="#f8e8e5" stroke="#ba7770" class="card"/>
+  <path d="M1214 883 Q1344 877 1485 884 M1213 1021 Q1345 1028 1483 1022" class="sketch" stroke="#ba7770"/>
+  <path d="M1233 915 Q1233 899 1249 899 L1282 899 Q1298 899 1298 915 L1298 947 Q1298 963 1282 963 L1249 963 Q1233 963 1233 947 Z" fill="none" stroke="#a7625c" stroke-width="3"/>
+  <path d="M1243 914 L1243 907 Q1243 889 1266 889 Q1288 889 1288 907 L1288 914 M1266 927 L1266 944" fill="none" stroke="#a7625c" stroke-width="3" stroke-linecap="round"/>
+  <text x="1315" y="916" class="heading">PostgreSQL vault</text>
+  <text x="1315" y="951" class="body">AES-256-GCM at rest</text>
+  <text x="1315" y="981" class="body">Flyway + refresh leases</text>
+  <text x="1315" y="1012" class="small">Conditional · opt-in</text>
+
+  <!-- OAuth connections -->
+  <path d="M309 949 C342 947 374 947 407 949" class="connector" stroke="#88709a" marker-end="url(#arrow-purple)"/>
+  <text x="315" y="925" class="small">Admin actions</text>
+  <path d="M737 914 C778 913 818 913 861 914" class="connector" stroke="#88709a" marker-end="url(#arrow-purple)"/>
+  <path d="M861 982 C819 984 778 984 737 982" class="connector" stroke="#88709a" marker-end="url(#arrow-purple)"/>
+  <path d="M735 845 L735 833 L1188 833 L1188 858 L1200 871" class="connector" stroke="#88709a" marker-start="url(#arrow-purple)" marker-end="url(#arrow-purple)"/>
+  <text x="847" y="863" class="small">Encrypted tokens · refresh leases</text>
+
+  <text x="94" y="1134" class="small">Without vaulted OAuth enabled, ApiLink runs without PostgreSQL or the background refresh scheduler.</text>
+</svg>
