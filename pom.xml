@@ -10,7 +10,7 @@
     </parent>
     <groupId>io.github.agrosu</groupId>
     <artifactId>apilink-parent</artifactId>
-    <version>0.4.0-SNAPSHOT</version>
+    <version>0.4.4</version>
     <packaging>pom</packaging>
     <name>ApiLink Parent</name>
     <description>ApiLink — Vendor-Agnostic Stateful OAuth 2.0 &amp; OpenAPI 3.x MCP Security Gateway</description>
