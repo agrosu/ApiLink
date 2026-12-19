@@ -6,7 +6,7 @@ Published plain library JAR (`io.github.agrosu:apilink-core`, plus `-sources.jar
 - **Zero auto-configuration:** Ships no `META-INF/spring.factories` and no `AutoConfiguration.imports`. Consuming apps opt in explicitly via `@Import` or `@ComponentScan("io.github.agrosu.apilink")`.
 - **No database, security, or actuator baggage:** Zero PostgreSQL, `spring-jdbc`, Flyway, Spring Security, Actuator, or Prometheus dependencies.
 - **Optional MCP starter:** `org.springframework.ai:spring-ai-starter-mcp-server-webmvc` is declared `<optional>true</optional>`. `McpToolRegistrationConfig` is guarded with `@ConditionalOnClass` so non-MCP consumers can scan the package without pulling Tomcat or Spring AI MCP.
-- **Flattened POM note:** The published POM pins resolved dependency versions (including Spring Boot `4.2.0` and Spring AI `2.1.0`) and does not carry this repository's parent CVE overrides (`tomcat.version`, `postgresql.version`, `commons-codec.version`, `objenesis.version`). Downstream applications manage their own dependency versions and security overrides via their own BOM or `<dependencyManagement>`.
+- **Flattened POM note:** The published POM pins resolved dependency versions (including Spring Boot `4.2.0` and Spring AI `2.1.0`) and does not carry this repository's parent CVE overrides (`jackson-bom.version`, `tomcat.version`, `postgresql.version`, `commons-codec.version`, `objenesis.version`). Downstream applications manage their own dependency versions and security overrides via their own BOM or `<dependencyManagement>`.
 
 ## Consuming via GitHub Packages
 
@@ -24,7 +24,7 @@ GitHub Packages requires authentication even for public repositories (`GITHUB_TO
   <dependency>
     <groupId>io.github.agrosu</groupId>
     <artifactId>apilink-core</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
   </dependency>
   <!-- Optional: add explicitly only if you use or extend McpToolRegistrationConfig -->
   <dependency>
@@ -78,7 +78,7 @@ apilink:
           - listItems
 ```
 
-## Local Snapshot Workflow
+## Local Development Workflow
 
 For fast local iteration against a downstream project without tagging or pushing to GitHub Packages:
 
@@ -87,7 +87,7 @@ For fast local iteration against a downstream project without tagging or pushing
 ./mvnw -B -pl apilink-core install -DskipTests
 ```
 
-Then point the downstream project to `io.github.agrosu:apilink-core:0.4.0-SNAPSHOT`. For production builds, always tag an immutable release (`vX.Y.Z`) and pin consumers to that exact version.
+Then point the downstream project to `io.github.agrosu:apilink-core:0.5.0`. For production builds, publish an immutable release (`vX.Y.Z`) and pin consumers to that exact version.
 
 ## Package Interface
 

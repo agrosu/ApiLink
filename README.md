@@ -4,7 +4,7 @@
 
 Put ApiLink in front of your REST APIs so AI agents / MCP clients (which own their own LLM keys) can call approved endpoints safely. ApiLink compiles local, SHA-256-pinned OpenAPI specs into MCP tools while keeping API keys, OAuth 2.0 tokens, and sensitive fields out of the model's reach—enforcing JSON Schema input validation, SSRF host pinning, per-service read/write rate limits, PII redaction, and structured ECS audit logs.
 
-> **Status:** `v0.4.0-SNAPSHOT` — multi-module Maven build (`apilink-core` plain library JAR published to GitHub Packages + `apilink-server` standalone runnable gateway) with the v0.3 proactive OAuth 2.0 refresh baseline. `DELETE` operations are banned at boot, and `POST`/`PUT`/`PATCH` tools require explicit opt-in via `expose.enabled-write-tools`.
+> **Status:** `v0.5.0` — multi-module Maven build (`apilink-core` plain library JAR published to GitHub Packages + `apilink-server` standalone runnable gateway) with the v0.3 proactive OAuth 2.0 refresh baseline. `DELETE` operations are banned at boot, and `POST`/`PUT`/`PATCH` tools require explicit opt-in via `expose.enabled-write-tools`.
 
 ---
 
@@ -201,7 +201,7 @@ An MCP request is authenticated and checked before the OpenAPI connector calls t
 
 # Build executable JAR and run bootless config/OpenAPI validation (no DB or free ports required)
 ./mvnw -DskipTests clean package
-java -jar apilink-server/target/apilink-server-0.4.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true
+java -jar apilink-server/target/apilink-server-0.5.0.jar --spring.profiles.active=local --apilink.validate-only=true
 ```
 
 ## Secret Scanning
@@ -237,28 +237,28 @@ Downstream Spring Boot 4.2 + Java 21 applications can import the lightweight, DB
   <dependency>
     <groupId>io.github.agrosu</groupId>
     <artifactId>apilink-core</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
   </dependency>
 </dependencies>
 ```
 
 GitHub Packages requires authentication even for public packages (`GITHUB_TOKEN` in Actions, a `read:packages` PAT in `~/.m2/settings.xml` locally, or a Docker BuildKit secret `--mount=type=secret,id=maven_settings,target=/root/.m2/settings.xml` in container builds). Declare `org.springframework.ai:spring-ai-starter-mcp-server-webmvc` explicitly if you also extend `McpToolRegistrationConfig`.
 
-For full consumer wiring (`ApiLinkCoreConfiguration`, `TokenVault`, optional `MeterRegistry`) and local snapshot development (`./mvnw -B -pl apilink-core install -DskipTests` → `0.4.0-SNAPSHOT`), see [`apilink-core/README.md`](./apilink-core/README.md).
+For full consumer wiring (`ApiLinkCoreConfiguration`, `TokenVault`, optional `MeterRegistry`) and local development (`./mvnw -B -pl apilink-core install -DskipTests` → `0.5.0`), see [`apilink-core/README.md`](./apilink-core/README.md).
 
 ## Releasing
 
 1. Confirm `main` is green in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) (`./mvnw -B -Dmaven.compiler.showDeprecation=true verify`).
 2. Create and push a unique SemVer tag matching `v*.*.*`:
    ```bash
-   git tag v0.4.0
-   git push origin v0.4.0
+   git tag v0.5.0
+   git push origin v0.5.0
    ```
 3. Monitor [`.github/workflows/publish-package.yml`](./.github/workflows/publish-package.yml) — it sets the version from the tag, verifies both modules, and publishes only `io.github.agrosu:apilink-core` to GitHub Packages (`apilink-parent` and `apilink-server` skip deploy). GitHub Packages versions are immutable: a re-pushed tag fails with HTTP 409, so bump the version for any fix.
-4. Pin downstream applications to the exact released version (e.g., `0.4.0`).
+4. Pin downstream applications to the exact released version (e.g., `0.5.0`).
 
 - **[`docs/local-quickstart.md`](./docs/local-quickstart.md)** — Detailed local setup, MCP/HTTP client integration, and OAuth walkthroughs.
-- **[`apilink-core/README.md`](./apilink-core/README.md)** — Library interface, minimal consumer wiring, and local `-SNAPSHOT` workflow.
+- **[`apilink-core/README.md`](./apilink-core/README.md)** — Library interface, minimal consumer wiring, and local development workflow.
 - **[`apilink-server/README.md`](./apilink-server/README.md)** — Standalone server modules, database migrations, and local/Docker run commands.
 - **[`AGENTS.md`](./AGENTS.md)** — Agent onboarding, quick commands, and non-negotiables.
 - **[`skills/api-link/SKILL.md`](./skills/api-link/SKILL.md)** — Engineering baseline, security guardrails, and pre-PR checklist.

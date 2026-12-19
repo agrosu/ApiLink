@@ -49,7 +49,7 @@ public class OpenApiConnector {
 
 	public static final String DEFAULT_ACCEPT_HEADER = MediaType.APPLICATION_JSON_VALUE;
 
-	public static final String DEFAULT_USER_AGENT = "ApiLink/0.4";
+	public static final String DEFAULT_USER_AGENT = "ApiLink/0.5";
 
 	private static final Pattern PATH_PLACEHOLDER = Pattern.compile("\\{([^}]+)}");
 
