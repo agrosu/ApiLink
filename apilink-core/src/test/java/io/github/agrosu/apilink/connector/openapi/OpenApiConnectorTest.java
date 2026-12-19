@@ -398,7 +398,7 @@ class OpenApiConnectorTest {
 		// 2. Default headers: Accept deduplicated (custom replaces built-in), built-in
 		// User-Agent sent, custom version sent
 		assertThat(lastAcceptHeaders.get()).containsExactly("application/vnd.custom+json");
-		assertThat(lastUserAgentHeaders.get()).containsExactly(OpenApiConnector.DEFAULT_USER_AGENT);
+		assertThat(lastUserAgentHeaders.get()).containsExactly("ApiLink/0.5");
 		assertThat(lastApiVersionHeader.get()).isEqualTo("2026-12-01");
 
 		// 3. Runtime caller attempting to override configured service default header

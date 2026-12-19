@@ -12,8 +12,8 @@ Guide for AI coding agents working in the **ApiLink** repository (`io.github.agr
 ```bash
 ./mvnw verify          # Run unit & Testcontainers integration tests across both modules
 ./mvnw -pl apilink-server spring-boot:run -Dspring-boot.run.profiles=local # Start locally (with docker compose postgres)
-./mvnw clean package   # Build apilink-core library JAR + apilink-server executable JAR (apilink-server/target/apilink-server-0.4.0-SNAPSHOT.jar)
-java -jar apilink-server/target/apilink-server-0.4.0-SNAPSHOT.jar --spring.profiles.active=local --apilink.validate-only=true # Bootless dry-run validation
+./mvnw clean package   # Build apilink-core library JAR + apilink-server executable JAR (apilink-server/target/apilink-server-0.5.0.jar)
+java -jar apilink-server/target/apilink-server-0.5.0.jar --spring.profiles.active=local --apilink.validate-only=true # Bootless dry-run validation
 ```
 
 ## Non-Negotiables
