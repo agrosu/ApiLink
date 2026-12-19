@@ -7,11 +7,19 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
+  gitleaks:
+    uses: ./.github/workflows/secret-scan.yml
+    permissions:
+      contents: read
+
   publish:
+    needs: gitleaks
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
 
@@ -28,7 +36,7 @@ jobs:
       - name: Set version from Git tag
         run: |
           VERSION="${GITHUB_REF#refs/tags/v}"
-          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid SemVer tag version: ${VERSION}" >&2
             exit 1
           fi
