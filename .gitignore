@@ -1,0 +1,50 @@
+HELP.md
+target/
+.flattened-pom.xml
+.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+### Local Secrets & Config ###
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+local-services.yaml
+
+### STS ###
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+
+### IntelliJ IDEA ###
+.idea
+*.iws
+*.iml
+*.ipr
+
+### NetBeans ###
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+build/
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+### VS Code ###
+.vscode/
+
+### Local Agent & Workflow Skills (kept local, excluded from public repo) ###
+skills/egm/
+skills/system/
+
+### OS ###
+.DS_Store
