@@ -1,6 +1,6 @@
 # `apilink-core`
 
-Published plain library JAR (`io.github.agrosu:apilink-core`, plus `-sources.jar` and a flattened standalone POM with no `<parent>` dependency) providing ApiLink's vendor-agnostic OpenAPI 3.x-to-MCP security gateway engine for Spring Boot 4.2 + Java 21 applications.
+Published plain library JAR (`io.github.agrosu:apilink-core`, plus `-sources.jar` and a flattened standalone POM with no `<parent>` dependency) providing ApiLink's vendor-agnostic OpenAPI 3.x-to-MCP security gateway engine for Spring Boot 4.2 + Java 25 applications.
 
 - **Packaging:** Plain JAR (no `spring-boot-maven-plugin` repackage, no `BOOT-INF/`).
 - **Zero auto-configuration:** Ships no `META-INF/spring.factories` and no `AutoConfiguration.imports`. Consuming apps opt in explicitly via `@Import` or `@ComponentScan("io.github.agrosu.apilink")`.
@@ -24,7 +24,7 @@ GitHub Packages requires authentication even for public repositories (`GITHUB_TO
   <dependency>
     <groupId>io.github.agrosu</groupId>
     <artifactId>apilink-core</artifactId>
-    <version>0.5.0</version>
+    <version>0.6.0</version>
   </dependency>
   <!-- Optional: add explicitly only if you use or extend McpToolRegistrationConfig -->
   <dependency>
@@ -87,7 +87,7 @@ For fast local iteration against a downstream project without tagging or pushing
 ./mvnw -B -pl apilink-core install -DskipTests
 ```
 
-Then point the downstream project to `io.github.agrosu:apilink-core:0.5.0`. For production builds, publish an immutable release (`vX.Y.Z`) and pin consumers to that exact version.
+Then point the downstream project to `io.github.agrosu:apilink-core:0.6.0`. For production builds, publish an immutable release (`vX.Y.Z`) and pin consumers to that exact version.
 
 ## Package Interface
 

@@ -26,7 +26,7 @@ Step-by-step guide to running **ApiLink** locally, connecting an existing OpenAP
 
 ### Prerequisites
 
-- **JDK 21+** (`java -version`)
+- **JDK 25+** (`java -version`)
 - **Docker** (required for PostgreSQL in the `local` profile and `./mvnw verify` Testcontainers tests)
 
 ### Option A: Full Local Stack (PostgreSQL + OAuth 2.0 + Built-in Mock Upstream)
@@ -51,7 +51,7 @@ The `local` profile (`src/main/resources/application-local.yaml`) preconfigures 
    Alternatively, build and run the executable JAR:
    ```bash
    ./mvnw -DskipTests clean package
-   java -jar apilink-server/target/apilink-server-0.5.0.jar --spring.profiles.active=local
+   java -jar apilink-server/target/apilink-server-0.6.0.jar --spring.profiles.active=local
    ```
 
 4. **Verify readiness on management port `8081`:**
@@ -241,7 +241,7 @@ apilink:
 Validate your YAML, `spec-sha256`, aliases, response projections, and JSON Schemas without opening ports or connecting to PostgreSQL:
 
 ```bash
-java -jar apilink-server/target/apilink-server-0.5.0.jar \
+java -jar apilink-server/target/apilink-server-0.6.0.jar \
   --spring.profiles.active=local \
   --spring.config.additional-location=file:./local-services.yaml \
   --apilink.validate-only=true

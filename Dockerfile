@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM eclipse-temurin:21-jdk-alpine AS builder
+FROM eclipse-temurin:25-jdk-alpine AS builder
 WORKDIR /workspace
 
 COPY mvnw pom.xml ./
@@ -14,7 +14,7 @@ COPY apilink-server/src ./apilink-server/src
 RUN ./mvnw -B -pl apilink-server -am package -DskipTests \
     && find /workspace/apilink-server/target -maxdepth 1 -name 'apilink-server-*.jar' ! -name '*-plain.jar' -exec cp {} /workspace/app.jar \;
 
-FROM eclipse-temurin:21-jre-alpine AS runtime
+FROM eclipse-temurin:25-jre-alpine AS runtime
 RUN addgroup -S apilink && adduser -S -G apilink apilink
 WORKDIR /app
 

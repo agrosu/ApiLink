@@ -1,6 +1,6 @@
 # AGENTS.md — ApiLink
 
-Guide for AI coding agents working in the **ApiLink** repository (`io.github.agrosu:apilink-parent`, modules `apilink-core` and `apilink-server`, package `io.github.agrosu.apilink` — a self-hosted, vendor-agnostic MCP security gateway for OpenAPI 3.x services with conditional OAuth 2.0 token vaulting, built on Java 21 + Spring Boot 4.2.0 + Spring AI 2.1.0 + Maven).
+Guide for AI coding agents working in the **ApiLink** repository (`io.github.agrosu:apilink-parent`, modules `apilink-core` and `apilink-server`, package `io.github.agrosu.apilink` — a self-hosted, vendor-agnostic MCP security gateway for OpenAPI 3.x services with conditional OAuth 2.0 token vaulting, built on Java 25 + Spring Boot 4.2.0 + Spring AI 2.1.0 + Maven).
 
 ## Start Here
 
@@ -12,8 +12,8 @@ Guide for AI coding agents working in the **ApiLink** repository (`io.github.agr
 ```bash
 ./mvnw verify          # Run unit & Testcontainers integration tests across both modules
 ./mvnw -pl apilink-server spring-boot:run -Dspring-boot.run.profiles=local # Start locally (with docker compose postgres)
-./mvnw clean package   # Build apilink-core library JAR + apilink-server executable JAR (apilink-server/target/apilink-server-0.5.0.jar)
-java -jar apilink-server/target/apilink-server-0.5.0.jar --spring.profiles.active=local --apilink.validate-only=true # Bootless dry-run validation
+./mvnw clean package   # Build apilink-core library JAR + apilink-server executable JAR (apilink-server/target/apilink-server-0.6.0.jar)
+java -jar apilink-server/target/apilink-server-0.6.0.jar --spring.profiles.active=local --apilink.validate-only=true # Bootless dry-run validation
 ```
 
 ## Non-Negotiables

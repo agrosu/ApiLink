@@ -3,7 +3,7 @@
 Standalone runnable Spring Boot 4.2 gateway application (`io.github.agrosu:apilink-server`) built on [`apilink-core`](../apilink-core/README.md). Adds conditional PostgreSQL OAuth 2.0 token vaulting, Flyway migrations, browser-bound PKCE setup endpoints, admin introspection, Spring Security filter chains, bootless dry-run validation, and a local mock upstream server.
 
 - **Not published to GitHub Packages:** `<maven.deploy.skip>true</maven.deploy.skip>` is set in `apilink-server/pom.xml`.
-- **Executable JAR:** Packaged by `spring-boot-maven-plugin` at `apilink-server/target/apilink-server-0.5.0.jar` (copied into the root [`Dockerfile`](../Dockerfile)).
+- **Executable JAR:** Packaged by `spring-boot-maven-plugin` at `apilink-server/target/apilink-server-0.6.0.jar` (copied into the root [`Dockerfile`](../Dockerfile)).
 - **Explicit component scan:** `ApiLinkApplication` declares `@SpringBootApplication(scanBasePackages = "io.github.agrosu.apilink")` and `@ConfigurationPropertiesScan("io.github.agrosu.apilink.config")`.
 
 ## Package Interface
@@ -56,7 +56,7 @@ Base package: `io.github.agrosu.apilink.server`
 
 # Build executable JAR and run bootless dry-run validation
 ./mvnw -pl apilink-server -am package -DskipTests
-java -jar apilink-server/target/apilink-server-0.5.0.jar --spring.profiles.active=local --apilink.validate-only=true
+java -jar apilink-server/target/apilink-server-0.6.0.jar --spring.profiles.active=local --apilink.validate-only=true
 
 # Run locally with PostgreSQL + LocalMockUpstreamServer
 docker compose up -d postgres
