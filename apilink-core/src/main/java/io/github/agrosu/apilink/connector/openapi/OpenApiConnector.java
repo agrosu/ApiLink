@@ -203,6 +203,61 @@ public class OpenApiConnector {
 		});
 	}
 
+	public ToolExecutionOutput execute(ValidatedCall validatedCall, CredentialProvider.ResolvedCredential credential,
+			OutboundBinding binding) {
+		Objects.requireNonNull(validatedCall, "validatedCall must not be null");
+		Objects.requireNonNull(credential, "credential must not be null");
+		Objects.requireNonNull(binding, "binding must not be null");
+
+		OpenApiOperationSpec spec = operationsByToolName.get(validatedCall.toolName());
+		if (spec == null) {
+			throw ApiLinkException.invalidArguments("Unknown or disabled tool: " + validatedCall.toolName());
+		}
+
+		Map<String, Object> pathParams = new LinkedHashMap<>(validatedCall.pathParams());
+		Map<String, Object> queryParams = new LinkedHashMap<>();
+		validatedCall.queryParams().forEach((name, values) -> {
+			if (values.size() == 1) {
+				queryParams.put(name, values.get(0));
+			}
+			else {
+				queryParams.put(name, values);
+			}
+		});
+		URI targetUri = buildTargetUri(binding.validatedOrigin().toString(), spec, pathParams, queryParams);
+
+		String targetHost = targetUri.getHost();
+		if (targetHost == null || !binding.allowedHosts().contains(targetHost)) {
+			throw ApiLinkException.invalidArguments("Outbound target host is not allowed");
+		}
+
+		RestClient client = serviceRestClients.openApiClient(spec.serviceId());
+		RestClient.RequestBodySpec requestSpec = client.method(HttpMethod.valueOf(spec.httpMethod())).uri(targetUri);
+		validatedCall.allowlistedHeaders().forEach(requestSpec::header);
+		requestSpec.header(credential.headerName(), credential.headerValue());
+		if (binding.idempotencyHeaderName() != null && binding.serverIdempotencyKey() != null) {
+			requestSpec.header(binding.idempotencyHeaderName(), binding.serverIdempotencyKey());
+		}
+
+		byte[] bodyBytes = validatedCall.canonicalBodyBytes();
+		if (validatedCall.bodyContentType() != null && bodyBytes.length > 0) {
+			requestSpec.contentType(MediaType.parseMediaType(validatedCall.bodyContentType())).body(bodyBytes);
+		}
+
+		int maxReadBytes = properties.defaults().maxResponseReadBytes();
+		return requestSpec.exchange((req, res) -> {
+			int status = res.getStatusCode().value();
+			HttpHeaders responseHeaders = res.getHeaders();
+			String contentType = responseHeaders.getFirst(HttpHeaders.CONTENT_TYPE);
+			String upstreamRequestId = firstNonBlank(responseHeaders.getFirst("X-Request-Id"),
+					responseHeaders.getFirst("X-Correlation-Id"), responseHeaders.getFirst("X-Transaction-Id"));
+			OptionalLong retryAfterSeconds = resolveUpstreamRetryAfter(responseHeaders, clock);
+			byte[] rawBody = ("HEAD".equals(spec.httpMethod()) || status == 204 || status == 304) ? new byte[0]
+					: boundedStreamReader.read(res.getBody(), responseHeaders.getContentLength(), maxReadBytes);
+			return new ToolExecutionOutput(status, rawBody, contentType, upstreamRequestId, retryAfterSeconds);
+		});
+	}
+
 	private static OptionalLong resolveUpstreamRetryAfter(HttpHeaders responseHeaders, Clock clock) {
 		OptionalLong fromRetryAfter = OutboundHeaderPolicy
 			.tryParseRetryAfterSeconds(responseHeaders.getFirst(HttpHeaders.RETRY_AFTER), clock);

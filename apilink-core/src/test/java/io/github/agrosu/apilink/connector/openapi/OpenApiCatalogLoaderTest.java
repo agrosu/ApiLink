@@ -36,6 +36,64 @@ class OpenApiCatalogLoaderTest {
 	}
 
 	@Test
+	void compileVerifiedBuildsOperationAndToolIndexes() {
+		ApiLinkProperties properties = new ApiLinkProperties(1, null, null,
+				ApiLinkProperties.DefaultsProperties.standard(), Map.of());
+		OpenApiCatalogLoader loader = new OpenApiCatalogLoader(properties, new DefaultResourceLoader());
+		byte[] spec = """
+				openapi: "3.1.0"
+				info:
+				  title: Verified
+				  version: "1.0.0"
+				paths:
+				  /ping:
+				    get:
+				      operationId: ping
+				      summary: Ping
+				      responses:
+				        "200":
+				          description: OK
+				""".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+		String sha = OpenApiCatalogLoader.sha256Hex(spec);
+
+		CompiledService compiled = loader.compileVerified("health", new ServiceConfig(sha, spec.length, true), spec);
+
+		assertThat(compiled.byOperationId()).containsKey("ping");
+		assertThat(compiled.byOperationId().get("ping").operationId()).isEqualTo("ping");
+		assertThat(compiled.byOperationId().get("ping").method()).isEqualTo("GET");
+		assertThat(compiled.byToolName()).containsKey("health__ping");
+	}
+
+	@Test
+	void compileVerifiedRejectsMissingOperationIdAndShaMismatch() {
+		ApiLinkProperties properties = new ApiLinkProperties(1, null, null,
+				ApiLinkProperties.DefaultsProperties.standard(), Map.of());
+		OpenApiCatalogLoader loader = new OpenApiCatalogLoader(properties, new DefaultResourceLoader());
+		byte[] missingId = """
+				openapi: "3.1.0"
+				info:
+				  title: Missing
+				  version: "1.0.0"
+				paths:
+				  /missing:
+				    get:
+				      responses:
+				        "200":
+				          description: OK
+				""".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+		String sha = OpenApiCatalogLoader.sha256Hex(missingId);
+
+		assertThatThrownBy(
+				() -> loader.compileVerified("health", new ServiceConfig(sha, missingId.length, true), missingId))
+			.isInstanceOf(IllegalStateException.class)
+			.hasMessageContaining("Missing operationId");
+		assertThatThrownBy(() -> loader.compileVerified("health",
+				new ServiceConfig("0".repeat(64), missingId.length, true), missingId))
+			.isInstanceOf(IllegalStateException.class)
+			.hasMessageContaining("SHA-256 mismatch");
+	}
+
+	@Test
 	@SuppressWarnings("unchecked")
 	void loadsComplexMultiMegabyteOas31SpecAndCompactsSchemas() {
 		assertThat(fixtureSizeBytes).isGreaterThanOrEqualTo(2L * 1024 * 1024);

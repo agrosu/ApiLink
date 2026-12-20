@@ -14,11 +14,14 @@ import io.github.agrosu.apilink.spi.ToolDefinition;
  * Immutable compiled representation of a single active OpenAPI 3.x operation exposed as
  * an MCP tool.
  */
-public record OpenApiOperationSpec(String toolName, String serviceId, String description, String httpMethod,
-		String pathTemplate, ActionType actionType, List<OpenApiParameterSpec> parameters,
-		String requestBodyContentType, boolean requestBodyRequired, Map<String, Object> inputJsonSchema) {
+public record OpenApiOperationSpec(String operationId, String toolName, String serviceId, String summary,
+		String description, String httpMethod, String pathTemplate, ActionType actionType,
+		List<OpenApiParameterSpec> parameters, String requestBodyContentType, boolean requestBodyRequired,
+		Map<String, Object> inputJsonSchema) {
 
 	public OpenApiOperationSpec {
+		operationId = operationId == null ? "" : operationId.trim();
+		summary = summary == null ? "" : summary;
 		if (toolName == null || toolName.isBlank()) {
 			throw new IllegalArgumentException("toolName must not be blank");
 		}
@@ -37,6 +40,17 @@ public record OpenApiOperationSpec(String toolName, String serviceId, String des
 		parameters = parameters == null ? List.of() : List.copyOf(parameters);
 		inputJsonSchema = inputJsonSchema == null ? Map.of("type", "object", "properties", Map.of())
 				: Collections.unmodifiableMap(new LinkedHashMap<>(inputJsonSchema));
+	}
+
+	public OpenApiOperationSpec(String toolName, String serviceId, String description, String httpMethod,
+			String pathTemplate, ActionType actionType, List<OpenApiParameterSpec> parameters,
+			String requestBodyContentType, boolean requestBodyRequired, Map<String, Object> inputJsonSchema) {
+		this("", toolName, serviceId, description, description, httpMethod, pathTemplate, actionType, parameters,
+				requestBodyContentType, requestBodyRequired, inputJsonSchema);
+	}
+
+	public String method() {
+		return httpMethod;
 	}
 
 	public ToolDefinition toToolDefinition() {
