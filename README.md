@@ -206,7 +206,7 @@ java -jar apilink-server/target/apilink-server-0.5.0.jar --spring.profiles.activ
 
 ## Secret Scanning
 
-The [secret scan workflow](./.github/workflows/secret-scan.yml) checks Git history on pushes, pull requests, and manual runs. Pull requests use the base branch's trusted Gitleaks ignore list, so proposed ignore-list edits cannot suppress findings in the same PR. Findings fail the workflow, and secret values are redacted from its logs. The [Gitleaks ignore list](./.gitleaksignore) contains only exact fingerprints for verified local-demo/test fixtures and heuristic matches, not broad rule or path exclusions. If a finding is reported, revoke or rotate the credential immediately and assess whether the affected history must be removed; do not dismiss a finding without confirming it is not a real credential.
+The [CI workflow](./.github/workflows/ci.yml) scans Git history with Gitleaks on branch pushes and pull requests before running verification. Pull requests use the base branch's trusted Gitleaks ignore list, so proposed ignore-list edits cannot suppress findings in the same PR. Version-tag releases are scanned by the [publish workflow](./.github/workflows/publish-package.yml), which only publishes after the scan and verification succeed. Findings fail the workflow, and secret values are redacted from its logs. The [Gitleaks ignore list](./.gitleaksignore) contains only exact fingerprints for verified local-demo/test fixtures and heuristic matches, not broad rule or path exclusions. If a finding is reported, revoke or rotate the credential immediately and assess whether the affected history must be removed; do not dismiss a finding without confirming it is not a real credential.
 
 ---
 
