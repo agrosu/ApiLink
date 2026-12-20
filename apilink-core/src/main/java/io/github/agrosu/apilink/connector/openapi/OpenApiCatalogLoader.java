@@ -106,6 +106,81 @@ public class OpenApiCatalogLoader {
 		return compileService(serviceId, service, compactor);
 	}
 
+	public CompiledService compileVerified(String serviceId, ServiceConfig config, byte[] boundedSpecBytes) {
+		Objects.requireNonNull(serviceId, "serviceId must not be null");
+		Objects.requireNonNull(config, "config must not be null");
+		Objects.requireNonNull(boundedSpecBytes, "boundedSpecBytes must not be null");
+		if (boundedSpecBytes.length > config.maxSpecBytes()) {
+			throw new IllegalArgumentException("OpenAPI spec exceeds maxSpecBytes");
+		}
+		String digest = sha256Hex(boundedSpecBytes);
+		if (!config.expectedSha256Hex().equalsIgnoreCase(digest)) {
+			throw new IllegalStateException("OpenAPI SHA-256 mismatch for service '" + serviceId + "'");
+		}
+		JsonNode rootDoc = parseOpenApiDocument(serviceId, "in-memory", boundedSpecBytes);
+		JsonNode pathsNode = rootDoc.get("paths");
+		if (pathsNode == null || !pathsNode.isObject() || pathsNode.isEmpty()) {
+			throw new IllegalStateException("OpenAPI spec for service '" + serviceId + "' has no 'paths' object");
+		}
+
+		SelectiveSchemaCompactor compactor = new SelectiveSchemaCompactor(properties.defaults().maxDescriptionChars());
+		Set<String> allowlist = new LinkedHashSet<>();
+		Map<String, OpenApiOperationSpec> activeTools = new LinkedHashMap<>();
+		for (Map.Entry<String, JsonNode> pathEntry : pathsNode.properties()) {
+			JsonNode pathItem = pathEntry.getValue();
+			if (pathItem == null || !pathItem.isObject()) {
+				continue;
+			}
+			for (Map.Entry<String, JsonNode> methodEntry : pathItem.properties()) {
+				String method = methodEntry.getKey().toLowerCase(Locale.ROOT);
+				JsonNode operation = methodEntry.getValue();
+				if (!HTTP_METHODS.contains(method) || operation == null || !operation.isObject()) {
+					continue;
+				}
+				String operationId = extractString(operation, "operationId");
+				if (operationId.isBlank()) {
+					throw new IllegalStateException("Missing operationId in service '" + serviceId + "' operation "
+							+ method.toUpperCase(Locale.ROOT) + " " + pathEntry.getKey());
+				}
+				if (!allowlist.add(operationId)) {
+					throw new IllegalStateException(
+							"Duplicate operationId '" + operationId + "' in service '" + serviceId + "'");
+				}
+			}
+		}
+
+		Map<String, String> aliasBySelector = Map.of();
+		Set<String> matchedAllowlistSelectors = new LinkedHashSet<>();
+		Set<String> matchedReadOverrides = new LinkedHashSet<>();
+		Set<String> matchedEnabledWrites = new LinkedHashSet<>();
+		Set<String> matchedAliases = new LinkedHashSet<>();
+		Map<String, String> seenToolNameToSelector = new LinkedHashMap<>();
+		List<String> loggedReadOverrides = new ArrayList<>();
+		List<String> loggedEnabledWrites = new ArrayList<>();
+		for (Map.Entry<String, JsonNode> pathEntry : pathsNode.properties()) {
+			JsonNode pathItem = pathEntry.getValue();
+			if (pathItem == null || !pathItem.isObject()) {
+				continue;
+			}
+			JsonNode pathLevelParams = pathItem.get("parameters");
+			for (Map.Entry<String, JsonNode> methodEntry : pathItem.properties()) {
+				compileOperationEntry(serviceId, pathEntry.getKey(), methodEntry.getKey(), methodEntry.getValue(),
+						pathLevelParams, rootDoc, compactor, allowlist, config.readOnlyDefault() ? Set.of() : Set.of(),
+						Set.of(), aliasBySelector, matchedAllowlistSelectors, matchedReadOverrides,
+						matchedEnabledWrites, matchedAliases, seenToolNameToSelector, activeTools, loggedReadOverrides,
+						loggedEnabledWrites);
+			}
+		}
+
+		Map<String, OpenApiOperationSpec> byOperationId = new LinkedHashMap<>();
+		Map<String, OpenApiOperationSpec> byToolName = new LinkedHashMap<>();
+		for (OpenApiOperationSpec operation : activeTools.values()) {
+			byOperationId.put(operation.operationId(), operation);
+			byToolName.put(operation.toolName(), operation);
+		}
+		return new CompiledService(Collections.unmodifiableMap(byOperationId), Collections.unmodifiableMap(byToolName));
+	}
+
 	private Map<String, OpenApiOperationSpec> compileService(String serviceId, ApiLinkProperties.ServiceConfig service,
 			SelectiveSchemaCompactor compactor) {
 		byte[] specBytes = loadAndVerifyPinnedSpecBytes(serviceId, service);
@@ -287,8 +362,9 @@ public class OpenApiCatalogLoader {
 
 		Map<String, Object> inputSchema = buildNestedInputSchema(mergedParams, body);
 
-		return new OpenApiOperationSpec(toolName, serviceId, description, httpMethod, pathTemplate, actionType,
-				mergedParams, body == null ? null : body.contentType(), body != null && body.required(), inputSchema);
+		return new OpenApiOperationSpec(extractString(opNode, "operationId"), toolName, serviceId,
+				extractSummary(opNode), description, httpMethod, pathTemplate, actionType, mergedParams,
+				body == null ? null : body.contentType(), body != null && body.required(), inputSchema);
 	}
 
 	private List<OpenApiParameterSpec> mergeParameters(String toolName, JsonNode pathLevelParams,
@@ -761,6 +837,10 @@ public class OpenApiCatalogLoader {
 			return "";
 		}
 		return node.get(field).asString().trim();
+	}
+
+	private static String extractSummary(JsonNode operation) {
+		return extractString(operation, "summary");
 	}
 
 	static String sha256Hex(byte[] bytes) {
