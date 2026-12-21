@@ -3,6 +3,9 @@ package io.github.agrosu.apilink.connector.openapi;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.URI;
+import java.time.Duration;
+import java.util.Set;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -169,6 +172,30 @@ class OpenApiConnectorTest {
 		OpenApiCatalogLoader loader = new OpenApiCatalogLoader(props, new DefaultResourceLoader());
 		connector = new OpenApiConnector(props, loader.loadAll(), clients, new BoundedStreamReader(),
 				new ObjectMapper(), FIXED_CLOCK);
+	}
+
+	@Test
+	void dispatchesValidatedOperationWithoutStartupMaps() {
+		var properties = new ApiLinkProperties(1, null, null, null, Map.of());
+		var mapper = new ObjectMapper();
+		var operation = connector.findOperation("catalog__getCategory").orElseThrow();
+		var call = call(operation.toolName(), Map.of("path", Map.of("categoryId", "cat-1"), "query",
+				Map.of("includeArchived", true), "headers", Map.of("X-Tenant-Hint", "eu-west")));
+		var validated = new DefaultOpenApiInputValidator(mapper).validate(operation, call);
+		var origin = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+		var timeout = Duration.ofSeconds(2);
+		var binding = new OutboundBinding(origin, Set.of(origin.getHost()), timeout, timeout, timeout, null, null);
+		var stateless = OpenApiConnector.stateless(properties, openApiHttpClient, new SsrfIpValidator(true),
+				new BoundedStreamReader(), mapper);
+		assertThat(stateless.listTools()).isEmpty();
+		assertThat(stateless.execute(validated, STATIC_CREDENTIAL, binding).statusCode()).isEqualTo(200);
+		assertThat(lastRawUri.get()).isEqualTo("/categories/cat-1?includeArchived=true");
+		assertThat(lastTenantHeader.get()).isEqualTo("eu-west");
+		var production = OpenApiConnector.stateless(properties, openApiHttpClient, new SsrfIpValidator(false),
+				new BoundedStreamReader(), mapper);
+		assertThatThrownBy(() -> production.execute(validated, STATIC_CREDENTIAL, binding))
+			.isInstanceOf(io.github.agrosu.apilink.http.SsrfBlockedException.class);
+		assertThat(requestCount.get()).isOne();
 	}
 
 	@AfterEach

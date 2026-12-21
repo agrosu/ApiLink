@@ -13,7 +13,11 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.regex.Matcher;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import io.github.agrosu.apilink.http.AllowedHostsInterceptor;
+import io.github.agrosu.apilink.http.SsrfIpValidator;
 import java.util.regex.Pattern;
 
 import io.github.agrosu.apilink.config.ApiLinkProperties;
@@ -65,6 +69,32 @@ public class OpenApiConnector {
 
 	private final Clock clock;
 
+	private final BiFunction<String, OutboundBinding, RestClient> boundClient;
+
+	public static OpenApiConnector stateless(ApiLinkProperties properties, CloseableHttpClient httpClient,
+			SsrfIpValidator validator, BoundedStreamReader reader, ObjectMapper mapper) {
+		Objects.requireNonNull(httpClient);
+		Objects.requireNonNull(validator);
+		return new OpenApiConnector(properties, Map.of(),
+				new SharedHttpClientConfig.ServiceRestClients(Map.of(), Map.of()), reader, mapper, Clock.systemUTC(),
+				(serviceId, binding) -> {
+					var interceptor = new AllowedHostsInterceptor(serviceId, binding.allowedHosts(),
+							validator.allowLoopback());
+					int total = timeoutMillis(binding.totalTimeout());
+					return SharedHttpClientConfig.createRestClient(httpClient, interceptor,
+							Math.min(total, timeoutMillis(binding.connectTimeout())),
+							Math.min(total, timeoutMillis(binding.readTimeout())));
+				});
+	}
+
+	private static int timeoutMillis(java.time.Duration timeout) {
+		long millis = timeout.toMillis();
+		if (millis < 1 || millis > Integer.MAX_VALUE) {
+			throw new IllegalArgumentException("Timeout must be a positive millisecond value within integer range");
+		}
+		return (int) millis;
+	}
+
 	@Autowired
 	public OpenApiConnector(ApiLinkProperties properties, OpenApiCatalogLoader catalogLoader,
 			SharedHttpClientConfig.ServiceRestClients serviceRestClients, BoundedStreamReader boundedStreamReader,
@@ -76,6 +106,13 @@ public class OpenApiConnector {
 	public OpenApiConnector(ApiLinkProperties properties, Map<String, OpenApiOperationSpec> operationsByToolName,
 			SharedHttpClientConfig.ServiceRestClients serviceRestClients, BoundedStreamReader boundedStreamReader,
 			ObjectMapper objectMapper, Clock clock) {
+		this(properties, operationsByToolName, serviceRestClients, boundedStreamReader, objectMapper, clock, null);
+	}
+
+	private OpenApiConnector(ApiLinkProperties properties, Map<String, OpenApiOperationSpec> operationsByToolName,
+			SharedHttpClientConfig.ServiceRestClients serviceRestClients, BoundedStreamReader boundedStreamReader,
+			ObjectMapper objectMapper, Clock clock, BiFunction<String, OutboundBinding, RestClient> boundClient) {
+		this.boundClient = boundClient;
 		this.properties = Objects.requireNonNull(properties, "properties must not be null");
 		this.operationsByToolName = Map
 			.copyOf(Objects.requireNonNull(operationsByToolName, "operationsByToolName must not be null"));
@@ -209,9 +246,15 @@ public class OpenApiConnector {
 		Objects.requireNonNull(credential, "credential must not be null");
 		Objects.requireNonNull(binding, "binding must not be null");
 
-		OpenApiOperationSpec spec = operationsByToolName.get(validatedCall.toolName());
+		OpenApiOperationSpec spec = boundClient == null ? operationsByToolName.get(validatedCall.toolName())
+				: validatedCall.operation();
 		if (spec == null) {
 			throw ApiLinkException.invalidArguments("Unknown or disabled tool: " + validatedCall.toolName());
+		}
+
+		if (!spec.serviceId().equals(validatedCall.serviceId()) || !spec.toolName().equals(validatedCall.toolName())
+				|| !spec.operationId().equals(validatedCall.operationId())) {
+			throw ApiLinkException.invalidArguments("Validated operation identity mismatch");
 		}
 
 		Map<String, Object> pathParams = new LinkedHashMap<>(validatedCall.pathParams());
@@ -231,9 +274,12 @@ public class OpenApiConnector {
 			throw ApiLinkException.invalidArguments("Outbound target host is not allowed");
 		}
 
-		RestClient client = serviceRestClients.openApiClient(spec.serviceId());
+		RestClient client = boundClient == null ? serviceRestClients.openApiClient(spec.serviceId())
+				: boundClient.apply(spec.serviceId(), binding);
 		RestClient.RequestBodySpec requestSpec = client.method(HttpMethod.valueOf(spec.httpMethod())).uri(targetUri);
-		validatedCall.allowlistedHeaders().forEach(requestSpec::header);
+		Map<String, String> headers = validateAndExtractHeaders(new LinkedHashMap<>(validatedCall.allowlistedHeaders()),
+				null, credential);
+		headers.forEach(requestSpec::header);
 		requestSpec.header(credential.headerName(), credential.headerValue());
 		if (binding.idempotencyHeaderName() != null && binding.serverIdempotencyKey() != null) {
 			requestSpec.header(binding.idempotencyHeaderName(), binding.serverIdempotencyKey());
@@ -379,8 +425,8 @@ public class OpenApiConnector {
 
 	private static Map<String, String> validateAndExtractHeaders(Map<String, Object> headerParams,
 			ApiLinkProperties.ServiceConfig serviceConfig, CredentialProvider.ResolvedCredential credential) {
-		String configuredStaticHeader = (serviceConfig.auth() != null && serviceConfig.auth().isStaticHeader()
-				&& serviceConfig.auth().headerName() != null)
+		String configuredStaticHeader = (serviceConfig != null && serviceConfig.auth() != null
+				&& serviceConfig.auth().isStaticHeader() && serviceConfig.auth().headerName() != null)
 						? serviceConfig.auth().headerName().toLowerCase(Locale.ROOT) : "";
 		String credentialHeaderLower = (credential != null && credential.headerName() != null)
 				? credential.headerName().toLowerCase(Locale.ROOT) : "";
@@ -394,7 +440,8 @@ public class OpenApiConnector {
 
 		// 2. Service-configured static default-headers (case-insensitively deduplicated)
 		Set<String> lockedDefaultHeadersLower = new java.util.HashSet<>();
-		for (Map.Entry<String, String> entry : serviceConfig.defaultHeaders().entrySet()) {
+		Map<String, String> defaults = serviceConfig == null ? Map.of() : serviceConfig.defaultHeaders();
+		for (Map.Entry<String, String> entry : defaults.entrySet()) {
 			String name = entry.getKey();
 			String val = entry.getValue();
 			if (!OutboundHeaderPolicy.isValidHeaderName(name)) {

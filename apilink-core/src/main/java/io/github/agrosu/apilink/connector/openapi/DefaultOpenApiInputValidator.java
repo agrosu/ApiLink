@@ -63,7 +63,7 @@ public class DefaultOpenApiInputValidator implements OpenApiInputValidator {
 		}
 
 		return new ValidatedCall(call.serviceId(), operation.operationId(), operation.toolName(), pathParams,
-				queryParams, headers, bodyBytes, bodyContentType, call.context());
+				queryParams, headers, bodyBytes, bodyContentType, call.context(), operation);
 	}
 
 	private static Map<String, String> sectionStrings(Map<String, Object> arguments, String section) {
