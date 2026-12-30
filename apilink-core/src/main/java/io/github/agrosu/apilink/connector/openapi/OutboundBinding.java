@@ -15,9 +15,9 @@ public record OutboundBinding(URI validatedOrigin, Set<String> allowedHosts, Dur
 
 	public OutboundBinding {
 		Objects.requireNonNull(validatedOrigin, "validatedOrigin must not be null");
-		Objects.requireNonNull(connectTimeout, "connectTimeout must not be null");
-		Objects.requireNonNull(readTimeout, "readTimeout must not be null");
-		Objects.requireNonNull(totalTimeout, "totalTimeout must not be null");
+		validateTimeout(connectTimeout, "connectTimeout");
+		validateTimeout(readTimeout, "readTimeout");
+		validateTimeout(totalTimeout, "totalTimeout");
 		if (!"https".equalsIgnoreCase(validatedOrigin.getScheme())
 				&& !"http".equalsIgnoreCase(validatedOrigin.getScheme())) {
 			throw new IllegalArgumentException("validatedOrigin must use HTTP or HTTPS");
@@ -32,6 +32,13 @@ public record OutboundBinding(URI validatedOrigin, Set<String> allowedHosts, Dur
 		String host = validatedOrigin.getHost();
 		if (host == null || !allowedHosts.contains(host)) {
 			throw new IllegalArgumentException("validatedOrigin host is not allowed");
+		}
+	}
+
+	private static void validateTimeout(Duration timeout, String name) {
+		Objects.requireNonNull(timeout, name + " must not be null");
+		if (timeout.isZero() || timeout.isNegative() || timeout.compareTo(Duration.ofMillis(Integer.MAX_VALUE)) > 0) {
+			throw new IllegalArgumentException(name + " must be positive and at most " + Integer.MAX_VALUE + " ms");
 		}
 	}
 }

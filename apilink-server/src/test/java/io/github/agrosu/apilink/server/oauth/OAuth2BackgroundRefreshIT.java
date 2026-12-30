@@ -247,6 +247,34 @@ class OAuth2BackgroundRefreshIT {
 		assertThat(status.refreshLeaseUntil()).isNull();
 	}
 
+	@Test
+	void refreshScanPagesPastFiveHundredRowsWithTheSameTimestamp() {
+		Instant now = Instant.now();
+		seedToken("test-access", "test-refresh", now.plusSeconds(600), now.plusSeconds(3600), Duration.ofMinutes(1));
+		jdbcClient.sql("""
+				INSERT INTO oauth_tokens (
+				    owner_id, service_id, status, key_id, access_token_iv, access_token_ct,
+				    refresh_token_iv, refresh_token_ct, token_type, scopes, access_token_expires_at,
+				    refresh_token_expires_at, version, updated_at, last_refreshed_at, refresh_lease_until)
+				SELECT 'candidate-' || lpad(candidate::text, 4, '0'), service_id, status, key_id,
+				    access_token_iv, access_token_ct, refresh_token_iv, refresh_token_ct, token_type, scopes,
+				    access_token_expires_at, refresh_token_expires_at, version, updated_at,
+				    last_refreshed_at - interval '1 hour', now() + interval '1 hour'
+				FROM oauth_tokens CROSS JOIN generate_series(1, 501) AS series(candidate)
+				WHERE owner_id = :ownerId AND service_id = :serviceId
+				""").param("ownerId", shopKey.ownerId()).param("serviceId", shopKey.serviceId()).update();
+
+		var through = tokenVault.findRefreshScanEnd().orElseThrow();
+		var first = tokenVault.findRefreshCandidates(null, through, 500);
+		assertThat(first).hasSize(500);
+		assertThat(first.getFirst().ownerId()).isEqualTo("candidate-0001");
+		assertThat(first.getLast().ownerId()).isEqualTo("candidate-0500");
+
+		var after = io.github.agrosu.apilink.spi.TokenVault.RefreshPosition.from(first.getLast());
+		var second = tokenVault.findRefreshCandidates(after, through, 500);
+		assertThat(second).extracting(row -> row.ownerId()).containsExactly("candidate-0501", shopKey.ownerId());
+	}
+
 	private void seedToken(String accessToken, String refreshToken, Instant accessExpiresAt, Instant refreshExpiresAt,
 			Duration age) {
 		tokenVault

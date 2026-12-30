@@ -198,6 +198,28 @@ class OpenApiConnectorTest {
 		assertThat(requestCount.get()).isOne();
 	}
 
+	@Test
+	void dispatchesValidatedPathSelectedOperationWithoutAnOperationId() {
+		var mapper = new ObjectMapper();
+		var catalogOperation = connector.findOperation("catalog__getCategory").orElseThrow();
+		var operation = new OpenApiOperationSpec(catalogOperation.toolName(), catalogOperation.serviceId(),
+				catalogOperation.description(), catalogOperation.method(), catalogOperation.pathTemplate(),
+				catalogOperation.actionType(), catalogOperation.parameters(), catalogOperation.requestBodyContentType(),
+				catalogOperation.requestBodyRequired(), catalogOperation.inputJsonSchema());
+		var call = call(operation.toolName(),
+				Map.of("path", Map.of("categoryId", "cat-1"), "query", Map.of("includeArchived", false)));
+		var validated = new DefaultOpenApiInputValidator(mapper).validate(operation, call);
+		var origin = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+		var timeout = Duration.ofSeconds(2);
+		var binding = new OutboundBinding(origin, Set.of(origin.getHost()), timeout, timeout, timeout, null, null);
+		var stateless = OpenApiConnector.stateless(new ApiLinkProperties(1, null, null, null, Map.of()),
+				openApiHttpClient, new SsrfIpValidator(true), new BoundedStreamReader(), mapper);
+
+		assertThat(validated.operationId()).isEqualTo("GET " + operation.pathTemplate());
+		assertThat(stateless.execute(validated, STATIC_CREDENTIAL, binding).statusCode()).isEqualTo(200);
+		assertThat(lastRawUri.get()).isEqualTo("/categories/cat-1?includeArchived=false");
+	}
+
 	@AfterEach
 	void tearDown() throws Exception {
 		if (server != null) {
@@ -208,6 +230,48 @@ class OpenApiConnectorTest {
 		}
 		if (openApiHttpClient != null) {
 			openApiHttpClient.close();
+		}
+	}
+
+	@Test
+	void totalTimeoutAppliesWhileReadingATricklingBody() {
+		server.createContext("/slow", exchange -> {
+			try (exchange) {
+				exchange.sendResponseHeaders(200, 0);
+				var body = exchange.getResponseBody();
+				for (int i = 0; i < 60; i++) {
+					body.write('x');
+					body.flush();
+					Thread.sleep(Duration.ofMillis(40));
+				}
+			}
+			catch (InterruptedException ex) {
+				Thread.currentThread().interrupt();
+			}
+		});
+		var mapper = new ObjectMapper();
+		var validator = new DefaultOpenApiInputValidator(mapper);
+		var operation = new OpenApiOperationSpec("slow", "catalog__slow", "catalog", "", "", "GET", "/slow",
+				io.github.agrosu.apilink.spi.ActionType.READ, List.of(), null, false, Map.of("type", "object"));
+		var validated = validator.validate(operation, call(operation.toolName(), Map.of()));
+		var origin = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+		var phaseTimeout = Duration.ofSeconds(2);
+		var binding = new OutboundBinding(origin, Set.of(origin.getHost()), phaseTimeout, phaseTimeout,
+				Duration.ofMillis(750), null, null);
+		try (var stateless = OpenApiConnector.stateless(new ApiLinkProperties(1, null, null, null, Map.of()),
+				openApiHttpClient, new SsrfIpValidator(true), new BoundedStreamReader(), mapper)) {
+			assertThatThrownBy(() -> stateless.execute(validated, STATIC_CREDENTIAL, binding))
+				.isInstanceOf(org.springframework.web.client.ResourceAccessException.class)
+				.hasMessageContaining("total timeout");
+
+			var fast = connector.findOperation("catalog__getCategory").orElseThrow();
+			var fastCall = call(fast.toolName(),
+					Map.of("path", Map.of("categoryId", "cat-1"), "query", Map.of("includeArchived", false)));
+			var fastBinding = new OutboundBinding(origin, Set.of(origin.getHost()), phaseTimeout, phaseTimeout,
+					phaseTimeout, null, null);
+			assertThat(
+					stateless.execute(validator.validate(fast, fastCall), STATIC_CREDENTIAL, fastBinding).statusCode())
+				.isEqualTo(200);
 		}
 	}
 
@@ -245,6 +309,27 @@ class OpenApiConnectorTest {
 		assertThat(lastMethod.get()).isEqualTo("POST");
 		assertThat(lastContentType.get()).startsWith("application/x-www-form-urlencoded");
 		assertThat(lastBody.get()).contains("code=PROMO+2026").contains("quantity=3");
+
+		var mapper = new ObjectMapper();
+		var validator = new DefaultOpenApiInputValidator(mapper);
+		var origin = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+		var timeout = Duration.ofSeconds(2);
+		var binding = new OutboundBinding(origin, Set.of(origin.getHost()), timeout, timeout, timeout, null, null);
+		try (var stateless = OpenApiConnector.stateless(new ApiLinkProperties(1, null, null, null, Map.of()),
+				openApiHttpClient, new SsrfIpValidator(true), new BoundedStreamReader(), mapper)) {
+			for (ToolCall call : List.of(jsonCall, formCall)) {
+				var operation = connector.findOperation(call.toolName()).orElseThrow();
+				connector.execute(call, STATIC_CREDENTIAL);
+				String legacyBody = lastBody.get();
+				String legacyContentType = lastContentType.get();
+
+				assertThat(
+						stateless.execute(validator.validate(operation, call), STATIC_CREDENTIAL, binding).statusCode())
+					.isEqualTo(200);
+				assertThat(lastBody.get()).isEqualTo(legacyBody);
+				assertThat(lastContentType.get()).isEqualTo(legacyContentType);
+			}
+		}
 	}
 
 	@ParameterizedTest

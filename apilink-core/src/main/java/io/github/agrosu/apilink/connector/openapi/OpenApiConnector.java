@@ -13,10 +13,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.function.BiFunction;
 import java.util.regex.Matcher;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
-import io.github.agrosu.apilink.http.AllowedHostsInterceptor;
 import io.github.agrosu.apilink.http.SsrfIpValidator;
 import java.util.regex.Pattern;
 
@@ -34,8 +32,6 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
-import org.springframework.util.LinkedMultiValueMap;
-import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.util.UriUtils;
 import tools.jackson.databind.ObjectMapper;
@@ -47,7 +43,7 @@ import tools.jackson.databind.ObjectMapper;
  * {@link BoundedStreamReader}.
  */
 @Component
-public class OpenApiConnector {
+public class OpenApiConnector implements AutoCloseable {
 
 	public static final int MAX_TARGET_URI_BYTES = 8_192;
 
@@ -69,7 +65,7 @@ public class OpenApiConnector {
 
 	private final Clock clock;
 
-	private final BiFunction<String, OutboundBinding, RestClient> boundClient;
+	private final BoundOpenApiTransport boundTransport;
 
 	public static OpenApiConnector stateless(ApiLinkProperties properties, CloseableHttpClient httpClient,
 			SsrfIpValidator validator, BoundedStreamReader reader, ObjectMapper mapper) {
@@ -77,22 +73,7 @@ public class OpenApiConnector {
 		Objects.requireNonNull(validator);
 		return new OpenApiConnector(properties, Map.of(),
 				new SharedHttpClientConfig.ServiceRestClients(Map.of(), Map.of()), reader, mapper, Clock.systemUTC(),
-				(serviceId, binding) -> {
-					var interceptor = new AllowedHostsInterceptor(serviceId, binding.allowedHosts(),
-							validator.allowLoopback());
-					int total = timeoutMillis(binding.totalTimeout());
-					return SharedHttpClientConfig.createRestClient(httpClient, interceptor,
-							Math.min(total, timeoutMillis(binding.connectTimeout())),
-							Math.min(total, timeoutMillis(binding.readTimeout())));
-				});
-	}
-
-	private static int timeoutMillis(java.time.Duration timeout) {
-		long millis = timeout.toMillis();
-		if (millis < 1 || millis > Integer.MAX_VALUE) {
-			throw new IllegalArgumentException("Timeout must be a positive millisecond value within integer range");
-		}
-		return (int) millis;
+				new BoundOpenApiTransport(httpClient, validator.allowLoopback()));
 	}
 
 	@Autowired
@@ -111,8 +92,8 @@ public class OpenApiConnector {
 
 	private OpenApiConnector(ApiLinkProperties properties, Map<String, OpenApiOperationSpec> operationsByToolName,
 			SharedHttpClientConfig.ServiceRestClients serviceRestClients, BoundedStreamReader boundedStreamReader,
-			ObjectMapper objectMapper, Clock clock, BiFunction<String, OutboundBinding, RestClient> boundClient) {
-		this.boundClient = boundClient;
+			ObjectMapper objectMapper, Clock clock, BoundOpenApiTransport boundTransport) {
+		this.boundTransport = boundTransport;
 		this.properties = Objects.requireNonNull(properties, "properties must not be null");
 		this.operationsByToolName = Map
 			.copyOf(Objects.requireNonNull(operationsByToolName, "operationsByToolName must not be null"));
@@ -171,9 +152,9 @@ public class OpenApiConnector {
 
 		buildTargetUri(serviceConfig.baseUrl(), spec, pathParams, queryParams);
 		validateAndExtractHeaders(headerParams, serviceConfig, null);
-		Object bodyArg = args.get("body");
-		if ("application/x-www-form-urlencoded".equals(spec.requestBodyContentType()) && bodyArg != null) {
-			toFormBody(bodyArg);
+		if (MediaType.APPLICATION_FORM_URLENCODED_VALUE.equals(spec.requestBodyContentType())
+				&& args.containsKey("body")) {
+			OpenApiRequestBodyEncoder.encodeForm(args.get("body"));
 		}
 	}
 
@@ -208,21 +189,10 @@ public class OpenApiConnector {
 		// Apply resolved credential last so it is never overridable
 		requestSpec = requestSpec.header(credential.headerName(), credential.headerValue());
 
-		if (spec.requestBodyContentType() != null && bodyArg != null) {
-			if ("application/json".equals(spec.requestBodyContentType())
-					|| OpenApiCatalogLoader.isStructuredJsonMediaType(spec.requestBodyContentType())) {
-				byte[] jsonBytes = objectMapper.writeValueAsBytes(bodyArg);
-				requestSpec = requestSpec.contentType(MediaType.parseMediaType(spec.requestBodyContentType()))
-					.body(jsonBytes);
-			}
-			else if ("application/x-www-form-urlencoded".equals(spec.requestBodyContentType())) {
-				MultiValueMap<String, String> formBody = toFormBody(bodyArg);
-				requestSpec = requestSpec.contentType(MediaType.APPLICATION_FORM_URLENCODED).body(formBody);
-			}
-			else {
-				throw ApiLinkException
-					.invalidArguments("Unsupported requestBody content type: " + spec.requestBodyContentType());
-			}
+		if (spec.requestBodyContentType() != null && args.containsKey("body")) {
+			var contentType = MediaType.parseMediaType(spec.requestBodyContentType());
+			byte[] bytes = OpenApiRequestBodyEncoder.encode(spec.requestBodyContentType(), bodyArg, objectMapper);
+			requestSpec.contentType(contentType).body(bytes);
 		}
 
 		int maxReadBytes = properties.defaults().maxResponseReadBytes();
@@ -240,20 +210,25 @@ public class OpenApiConnector {
 		});
 	}
 
+	/**
+	 * Executes a bound call. Stateless connectors apply the binding's timeouts.
+	 * Registered catalogs retain the configured service client's timeouts.
+	 */
 	public ToolExecutionOutput execute(ValidatedCall validatedCall, CredentialProvider.ResolvedCredential credential,
 			OutboundBinding binding) {
 		Objects.requireNonNull(validatedCall, "validatedCall must not be null");
 		Objects.requireNonNull(credential, "credential must not be null");
 		Objects.requireNonNull(binding, "binding must not be null");
 
-		OpenApiOperationSpec spec = boundClient == null ? operationsByToolName.get(validatedCall.toolName())
+		OpenApiOperationSpec spec = boundTransport == null ? operationsByToolName.get(validatedCall.toolName())
 				: validatedCall.operation();
 		if (spec == null) {
 			throw ApiLinkException.invalidArguments("Unknown or disabled tool: " + validatedCall.toolName());
 		}
 
 		if (!spec.serviceId().equals(validatedCall.serviceId()) || !spec.toolName().equals(validatedCall.toolName())
-				|| !spec.operationId().equals(validatedCall.operationId())) {
+				|| !spec.invocationIdentity().equals(validatedCall.operationId())
+				|| (spec.operationId().isEmpty() && !spec.equals(validatedCall.operation()))) {
 			throw ApiLinkException.invalidArguments("Validated operation identity mismatch");
 		}
 
@@ -274,8 +249,16 @@ public class OpenApiConnector {
 			throw ApiLinkException.invalidArguments("Outbound target host is not allowed");
 		}
 
-		RestClient client = boundClient == null ? serviceRestClients.openApiClient(spec.serviceId())
-				: boundClient.apply(spec.serviceId(), binding);
+		if (boundTransport != null) {
+			return boundTransport.exchange(spec.serviceId(), binding,
+					client -> executeValidated(client, targetUri, spec, validatedCall, credential, binding));
+		}
+		return executeValidated(serviceRestClients.openApiClient(spec.serviceId()), targetUri, spec, validatedCall,
+				credential, binding);
+	}
+
+	private ToolExecutionOutput executeValidated(RestClient client, URI targetUri, OpenApiOperationSpec spec,
+			ValidatedCall validatedCall, CredentialProvider.ResolvedCredential credential, OutboundBinding binding) {
 		RestClient.RequestBodySpec requestSpec = client.method(HttpMethod.valueOf(spec.httpMethod())).uri(targetUri);
 		Map<String, String> headers = validateAndExtractHeaders(new LinkedHashMap<>(validatedCall.allowlistedHeaders()),
 				null, credential);
@@ -286,7 +269,7 @@ public class OpenApiConnector {
 		}
 
 		byte[] bodyBytes = validatedCall.canonicalBodyBytes();
-		if (validatedCall.bodyContentType() != null && bodyBytes.length > 0) {
+		if (validatedCall.bodyContentType() != null) {
 			requestSpec.contentType(MediaType.parseMediaType(validatedCall.bodyContentType())).body(bodyBytes);
 		}
 
@@ -302,6 +285,13 @@ public class OpenApiConnector {
 					: boundedStreamReader.read(res.getBody(), responseHeaders.getContentLength(), maxReadBytes);
 			return new ToolExecutionOutput(status, rawBody, contentType, upstreamRequestId, retryAfterSeconds);
 		});
+	}
+
+	@Override
+	public void close() {
+		if (boundTransport != null) {
+			boundTransport.close();
+		}
 	}
 
 	private static OptionalLong resolveUpstreamRetryAfter(HttpHeaders responseHeaders, Clock clock) {
@@ -565,32 +555,6 @@ public class OpenApiConnector {
 			return (Map<String, Object>) map;
 		}
 		throw ApiLinkException.invalidArguments("Argument section '" + section + "' must be an object");
-	}
-
-	private static MultiValueMap<String, String> toFormBody(Object bodyArg) {
-		if (!(bodyArg instanceof Map<?, ?> map)) {
-			throw ApiLinkException
-				.invalidArguments("Request body for application/x-www-form-urlencoded must be an object");
-		}
-		MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
-		for (Map.Entry<?, ?> entry : map.entrySet()) {
-			String key = String.valueOf(entry.getKey());
-			Object val = entry.getValue();
-			if (val == null) {
-				continue;
-			}
-			if (val instanceof List<?> list) {
-				for (Object item : list) {
-					if (item != null) {
-						form.add(key, stringifyScalar(item, "body." + key));
-					}
-				}
-			}
-			else {
-				form.add(key, stringifyScalar(val, "body." + key));
-			}
-		}
-		return form;
 	}
 
 	private static String stringifyScalar(Object value, String fieldName) {

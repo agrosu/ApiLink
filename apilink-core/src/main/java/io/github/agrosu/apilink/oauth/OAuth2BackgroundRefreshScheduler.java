@@ -17,6 +17,7 @@ import io.github.agrosu.apilink.spi.OAuthTokenRecord;
 import io.github.agrosu.apilink.spi.OAuthTokenStatusRecord;
 import io.github.agrosu.apilink.spi.OwnerServiceKey;
 import io.github.agrosu.apilink.spi.TokenVault;
+import io.github.agrosu.apilink.spi.TokenVault.RefreshPosition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -52,6 +53,8 @@ public class OAuth2BackgroundRefreshScheduler implements SmartLifecycle {
 
 	public static final int MAX_ROWS_PER_SWEEP = 25;
 
+	private static final int MAX_CANDIDATES_PER_SWEEP = 500;
+
 	public static final long SHUTDOWN_AWAIT_SECONDS = 20L;
 
 	private final ApiLinkProperties properties;
@@ -67,6 +70,13 @@ public class OAuth2BackgroundRefreshScheduler implements SmartLifecycle {
 	private final AtomicBoolean running = new AtomicBoolean(false);
 
 	private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
+
+	private final AtomicBoolean sweeping = new AtomicBoolean(false);
+
+	// Only the active sweep reads or updates the scan positions.
+	private RefreshPosition after;
+
+	private RefreshPosition through;
 
 	private volatile ScheduledExecutorService executor;
 
@@ -101,22 +111,39 @@ public class OAuth2BackgroundRefreshScheduler implements SmartLifecycle {
 	 * {@code apilink-server}); not part of the stable public API.
 	 */
 	public int runSweep() {
-		if (shuttingDown.get() || !properties.oauth().backgroundRefresh().isEnabled()) {
+		if (shuttingDown.get() || !properties.oauth().backgroundRefresh().isEnabled()
+				|| !sweeping.compareAndSet(false, true)) {
 			return 0;
 		}
-		List<OAuthTokenStatusRecord> candidates = tokenVault.findRefreshCandidates();
-		if (candidates.isEmpty()) {
+		try {
+			return sweepPage();
+		}
+		finally {
+			sweeping.set(false);
+		}
+	}
+
+	private int sweepPage() {
+		if (through == null) {
+			through = tokenVault.findRefreshScanEnd().orElse(null);
+		}
+		if (through == null) {
 			return 0;
 		}
 
+		List<OAuthTokenStatusRecord> candidates = tokenVault.findRefreshCandidates(after, through,
+				MAX_CANDIDATES_PER_SWEEP);
 		Instant now = clock.instant();
 		boolean globalEnabled = properties.oauth().backgroundRefresh().isEnabled();
 		int attempted = 0;
+		int examined = 0;
 
 		for (OAuthTokenStatusRecord candidate : candidates) {
 			if (shuttingDown.get() || attempted >= MAX_ROWS_PER_SWEEP) {
 				break;
 			}
+			after = RefreshPosition.from(candidate);
+			examined++;
 			if (!isEligibleCandidate(candidate, globalEnabled, now)) {
 				continue;
 			}
@@ -129,6 +156,10 @@ public class OAuth2BackgroundRefreshScheduler implements SmartLifecycle {
 			attempted++;
 			auditLogger.logOAuthBackgroundRefresh(key.ownerId(), key.serviceId(), result.outcome().metricValue(),
 					result.errorCode());
+		}
+		if (through.equals(after) || (examined == candidates.size() && candidates.size() < MAX_CANDIDATES_PER_SWEEP)) {
+			after = null;
+			through = null;
 		}
 		return attempted;
 	}

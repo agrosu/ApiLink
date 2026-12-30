@@ -103,7 +103,7 @@ public class ToolInvocationPipeline {
 		Map<String, Schema> schemas = new LinkedHashMap<>();
 		for (String toolName : openApiConnector.activeToolNames()) {
 			OpenApiOperationSpec op = openApiConnector.findOperation(toolName).orElseThrow();
-			JsonNode schemaNode = objectMapper.valueToTree(op.inputJsonSchema());
+			JsonNode schemaNode = objectMapper.valueToTree(op.validationJsonSchema());
 			schemas.put(toolName, schemaRegistry.getSchema(schemaNode));
 		}
 		this.compiledSchemas = Collections.unmodifiableMap(schemas);

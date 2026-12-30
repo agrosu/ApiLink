@@ -17,7 +17,15 @@ import io.github.agrosu.apilink.spi.ToolDefinition;
 public record OpenApiOperationSpec(String operationId, String toolName, String serviceId, String summary,
 		String description, String httpMethod, String pathTemplate, ActionType actionType,
 		List<OpenApiParameterSpec> parameters, String requestBodyContentType, boolean requestBodyRequired,
-		Map<String, Object> inputJsonSchema) {
+		Map<String, Object> inputJsonSchema, Map<String, Object> validationJsonSchema) {
+
+	public OpenApiOperationSpec(String operationId, String toolName, String serviceId, String summary,
+			String description, String httpMethod, String pathTemplate, ActionType actionType,
+			List<OpenApiParameterSpec> parameters, String requestBodyContentType, boolean requestBodyRequired,
+			Map<String, Object> inputJsonSchema) {
+		this(operationId, toolName, serviceId, summary, description, httpMethod, pathTemplate, actionType, parameters,
+				requestBodyContentType, requestBodyRequired, inputJsonSchema, inputJsonSchema);
+	}
 
 	public OpenApiOperationSpec {
 		operationId = operationId == null ? "" : operationId.trim();
@@ -40,6 +48,8 @@ public record OpenApiOperationSpec(String operationId, String toolName, String s
 		parameters = parameters == null ? List.of() : List.copyOf(parameters);
 		inputJsonSchema = inputJsonSchema == null ? Map.of("type", "object", "properties", Map.of())
 				: Collections.unmodifiableMap(new LinkedHashMap<>(inputJsonSchema));
+		validationJsonSchema = validationJsonSchema == null ? inputJsonSchema
+				: Collections.unmodifiableMap(new LinkedHashMap<>(validationJsonSchema));
 	}
 
 	public OpenApiOperationSpec(String toolName, String serviceId, String description, String httpMethod,
@@ -51,6 +61,10 @@ public record OpenApiOperationSpec(String operationId, String toolName, String s
 
 	public String method() {
 		return httpMethod;
+	}
+
+	String invocationIdentity() {
+		return operationId.isEmpty() ? httpMethod + " " + pathTemplate : operationId;
 	}
 
 	public ToolDefinition toToolDefinition() {

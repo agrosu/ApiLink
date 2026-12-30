@@ -32,9 +32,13 @@ public class DefaultOpenApiInputValidator implements OpenApiInputValidator {
 	@Override
 	public ValidatedCall validate(OpenApiOperationSpec operation, ToolCall call)
 			throws OpenApiInputValidationException {
+		if (!operation.serviceId().equals(call.serviceId()) || !operation.toolName().equals(call.toolName())) {
+			throw new OpenApiInputValidationException(
+					Map.of("$", List.of("Call does not match the compiled operation")));
+		}
 		JsonNode argsNode = objectMapper.valueToTree(call.arguments());
 		SchemaRegistry registry = SchemaRegistry.withDialect(SCHEMA_DIALECT);
-		Schema schema = registry.getSchema(objectMapper.valueToTree(operation.inputJsonSchema()));
+		Schema schema = registry.getSchema(objectMapper.valueToTree(operation.validationJsonSchema()));
 		List<Error> errors = schema.validate(argsNode);
 		if (!errors.isEmpty()) {
 			Map<String, List<String>> violations = new LinkedHashMap<>();
@@ -51,18 +55,13 @@ public class DefaultOpenApiInputValidator implements OpenApiInputValidator {
 		Map<String, String> headers = sectionStrings(arguments, "headers");
 
 		byte[] bodyBytes = new byte[0];
-		String bodyContentType = operation.requestBodyContentType();
-		Object body = arguments.get("body");
-		if (body != null) {
-			if (bodyContentType != null && bodyContentType.startsWith("application/json")) {
-				bodyBytes = objectMapper.writeValueAsBytes(body);
-			}
-			else if (bodyContentType != null) {
-				bodyBytes = body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-			}
+		String bodyContentType = null;
+		if (operation.requestBodyContentType() != null && arguments.containsKey("body")) {
+			bodyContentType = operation.requestBodyContentType();
+			bodyBytes = OpenApiRequestBodyEncoder.encode(bodyContentType, arguments.get("body"), objectMapper);
 		}
 
-		return new ValidatedCall(call.serviceId(), operation.operationId(), operation.toolName(), pathParams,
+		return new ValidatedCall(call.serviceId(), operation.invocationIdentity(), operation.toolName(), pathParams,
 				queryParams, headers, bodyBytes, bodyContentType, call.context(), operation);
 	}
 

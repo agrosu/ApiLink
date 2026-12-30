@@ -2,6 +2,8 @@ package io.github.agrosu.apilink.oauth;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -53,6 +55,8 @@ class OAuth2BackgroundRefreshSchedulerTest {
 	@BeforeEach
 	void setUp() {
 		tokenVault = mock(TokenVault.class);
+		doCallRealMethod().when(tokenVault).findRefreshScanEnd();
+		doCallRealMethod().when(tokenVault).findRefreshCandidates(any(), any(), anyInt());
 		tokenCoordinator = mock(OAuth2TokenCoordinator.class);
 		meterRegistry = new SimpleMeterRegistry();
 		auditLogger = new AuditLogger(meterRegistry);
@@ -253,6 +257,28 @@ class OAuth2BackgroundRefreshSchedulerTest {
 		when(tokenVault.findRefreshCandidates()).thenThrow(new IllegalStateException("db blip"));
 		scheduler.startWithInitialDelayMs(0L);
 		scheduler.stop();
+	}
+
+	@Test
+	void advancesPastAFullPageOfDisabledRowsAndWrapsAfterTheDueRow() {
+		var properties = propertiesWith(true, Map.of("shop", serviceConfig("shop", null, 12), "disabledSvc",
+				serviceConfig("disabledSvc", false, 12)));
+		var scheduler = new OAuth2BackgroundRefreshScheduler(properties, tokenVault, tokenCoordinator, auditLogger,
+				FIXED_CLOCK);
+		List<OAuthTokenStatusRecord> candidates = new ArrayList<>();
+		for (int i = 0; i < 500; i++) {
+			candidates.add(statusRow("disabled-" + i, "disabledSvc", NOW.minus(Duration.ofHours(20)), null, null));
+		}
+		candidates.add(statusRow("due-owner", "shop", NOW.minus(Duration.ofHours(18)), null, null));
+		when(tokenVault.findRefreshCandidates()).thenReturn(candidates);
+		when(tokenCoordinator.refreshInBackground(any())).thenReturn(new OAuth2TokenCoordinator.BackgroundRefreshResult(
+				OAuth2TokenCoordinator.BackgroundRefreshOutcome.SUCCESS, null));
+
+		assertThat(scheduler.runSweep()).isZero();
+		assertThat(scheduler.runSweep()).isOne();
+		assertThat(scheduler.runSweep()).isZero();
+		assertThat(scheduler.runSweep()).isOne();
+		verify(tokenCoordinator, times(2)).refreshInBackground(any());
 	}
 
 	private static OAuthTokenStatusRecord statusRow(String ownerId, String serviceId, Instant lastRefreshedAt,

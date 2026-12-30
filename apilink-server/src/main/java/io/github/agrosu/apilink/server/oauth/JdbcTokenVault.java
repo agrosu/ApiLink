@@ -83,6 +83,13 @@ public class JdbcTokenVault implements TokenVault {
 
 	private static final int REFRESH_CANDIDATE_LIMIT = 500;
 
+	private static final String REFRESH_CANDIDATES_FROM = """
+			FROM oauth_tokens
+			WHERE status = 'ACTIVE'
+			  AND refresh_token_iv IS NOT NULL AND octet_length(refresh_token_iv) > 0
+			  AND refresh_token_ct IS NOT NULL AND octet_length(refresh_token_ct) > 0
+			""";
+
 	public List<OAuthTokenStatusRecord> findAllTokenStatusesByOwner(String ownerId) {
 		Objects.requireNonNull(ownerId, "ownerId must not be null");
 		return jdbcClient.sql("SELECT " + STATUS_COLUMNS + """
@@ -109,14 +116,44 @@ public class JdbcTokenVault implements TokenVault {
 	 * {@code last_refreshed_at} first, for the background refresher's due-selection.
 	 */
 	public List<OAuthTokenStatusRecord> findRefreshCandidates() {
-		return jdbcClient.sql("SELECT " + STATUS_COLUMNS + """
-				FROM oauth_tokens
-				WHERE status = 'ACTIVE'
-				  AND refresh_token_iv IS NOT NULL AND octet_length(refresh_token_iv) > 0
-				  AND refresh_token_ct IS NOT NULL AND octet_length(refresh_token_ct) > 0
-				ORDER BY last_refreshed_at
+		return jdbcClient.sql("SELECT " + STATUS_COLUMNS + REFRESH_CANDIDATES_FROM + """
+				ORDER BY last_refreshed_at, owner_id, service_id
 				LIMIT :limit
 				""").param("limit", REFRESH_CANDIDATE_LIMIT).query(JdbcTokenVault::mapTokenStatusRecord).list();
+	}
+
+	@Override
+	public Optional<RefreshPosition> findRefreshScanEnd() {
+		return jdbcClient.sql("SELECT last_refreshed_at, owner_id, service_id " + REFRESH_CANDIDATES_FROM + """
+				ORDER BY last_refreshed_at DESC, owner_id DESC, service_id DESC
+				LIMIT 1
+				""")
+			.query((rs, rowNum) -> new RefreshPosition(rs.getTimestamp("last_refreshed_at").toInstant(),
+					rs.getString("owner_id"), rs.getString("service_id")))
+			.optional();
+	}
+
+	@Override
+	public List<OAuthTokenStatusRecord> findRefreshCandidates(RefreshPosition after, RefreshPosition through,
+			int limit) {
+		String lowerBound = after == null ? "" : """
+				AND (last_refreshed_at, owner_id, service_id) > (:afterTime, :afterOwner, :afterService)
+				""";
+		var query = jdbcClient.sql("SELECT " + STATUS_COLUMNS + REFRESH_CANDIDATES_FROM + lowerBound + """
+				AND (last_refreshed_at, owner_id, service_id) <= (:throughTime, :throughOwner, :throughService)
+				ORDER BY last_refreshed_at, owner_id, service_id
+				LIMIT :limit
+				""")
+			.param("throughTime", Timestamp.from(through.lastRefreshedAt()))
+			.param("throughOwner", through.ownerId())
+			.param("throughService", through.serviceId())
+			.param("limit", limit);
+		if (after != null) {
+			query.param("afterTime", Timestamp.from(after.lastRefreshedAt()))
+				.param("afterOwner", after.ownerId())
+				.param("afterService", after.serviceId());
+		}
+		return query.query(JdbcTokenVault::mapTokenStatusRecord).list();
 	}
 
 	/**

@@ -1,5 +1,7 @@
 package io.github.agrosu.apilink.spi;
 
+import java.time.Instant;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
@@ -46,6 +48,38 @@ public interface TokenVault {
 	 * selection.
 	 */
 	List<OAuthTokenStatusRecord> findRefreshCandidates();
+
+	/** Returns the last row in the ordered candidate set when starting a traversal. */
+	default Optional<RefreshPosition> findRefreshScanEnd() {
+		return findRefreshCandidates().stream().map(RefreshPosition::from).max(RefreshPosition.ORDER);
+	}
+
+	/** Reads a page after the cursor, up to and including the traversal boundary. */
+	default List<OAuthTokenStatusRecord> findRefreshCandidates(RefreshPosition after, RefreshPosition through,
+			int limit) {
+		return findRefreshCandidates().stream()
+			.filter(row -> RefreshPosition.from(row).isInScan(after, through))
+			.sorted(Comparator.comparing(RefreshPosition::from, RefreshPosition.ORDER))
+			.limit(limit)
+			.toList();
+	}
+
+	record RefreshPosition(Instant lastRefreshedAt, String ownerId, String serviceId) {
+
+		private static final Comparator<RefreshPosition> ORDER = Comparator
+			.comparing(RefreshPosition::lastRefreshedAt, Comparator.nullsFirst(Comparator.naturalOrder()))
+			.thenComparing(RefreshPosition::ownerId)
+			.thenComparing(RefreshPosition::serviceId);
+
+		public static RefreshPosition from(OAuthTokenStatusRecord row) {
+			return new RefreshPosition(row.lastRefreshedAt(), row.ownerId(), row.serviceId());
+		}
+
+		private boolean isInScan(RefreshPosition after, RefreshPosition through) {
+			return (after == null || ORDER.compare(this, after) > 0) && ORDER.compare(this, through) <= 0;
+		}
+
+	}
 
 	boolean tryClaimRefreshLease(OwnerServiceKey key, long expectedVersion, String leaseOwner, long leaseSeconds,
 			boolean honorBackoff);

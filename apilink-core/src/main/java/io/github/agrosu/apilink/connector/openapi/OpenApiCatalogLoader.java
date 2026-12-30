@@ -15,6 +15,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -352,26 +353,37 @@ public class OpenApiCatalogLoader {
 		}
 		String description = compactor.truncateDescription(rawDesc);
 
+		OpenApiValidationSchema validatorSchema = new OpenApiValidationSchema(rootDoc, jsonMapper);
+		Map<String, JsonNode> parameterSchemas = new LinkedHashMap<>();
 		List<OpenApiParameterSpec> mergedParams = mergeParameters(toolName, pathLevelParams, opNode.get("parameters"),
-				rootDoc, compactor);
+				rootDoc, compactor, parameterSchemas);
 
 		validatePathTemplateParameters(serviceId, toolName, pathTemplate, mergedParams);
 
 		RequestBodyCompiled body = compileRequestBody(serviceId, toolName, opNode.get("requestBody"), rootDoc,
 				compactor);
 
-		Map<String, Object> inputSchema = buildNestedInputSchema(mergedParams, body);
+		Map<String, Object> inputSchema = buildNestedInputSchema(mergedParams, body, OpenApiParameterSpec::schema,
+				body == null ? null : body.schema());
+		Object validationBody = body == null || body.sourceSchema() == null ? null
+				: validatorSchema.compile(body.sourceSchema());
+		Map<String, Object> runtimeSchema = validatorSchema
+			.attachDefinitions(buildNestedInputSchema(mergedParams, body, parameter -> {
+				JsonNode source = parameterSchemas.get(parameterKey(parameter.location(), parameter.name()));
+				return source == null ? parameter.schema() : validatorSchema.compile(source);
+			}, validationBody == null && body != null ? body.schema() : validationBody));
 
 		return new OpenApiOperationSpec(extractString(opNode, "operationId"), toolName, serviceId,
 				extractSummary(opNode), description, httpMethod, pathTemplate, actionType, mergedParams,
-				body == null ? null : body.contentType(), body != null && body.required(), inputSchema);
+				body == null ? null : body.contentType(), body != null && body.required(), inputSchema, runtimeSchema);
 	}
 
 	private List<OpenApiParameterSpec> mergeParameters(String toolName, JsonNode pathLevelParams,
-			JsonNode opLevelParams, JsonNode rootDoc, SelectiveSchemaCompactor compactor) {
+			JsonNode opLevelParams, JsonNode rootDoc, SelectiveSchemaCompactor compactor,
+			Map<String, JsonNode> parameterSchemas) {
 		Map<String, OpenApiParameterSpec> byKey = new LinkedHashMap<>();
-		collectParameters(toolName, pathLevelParams, rootDoc, compactor, byKey);
-		collectParameters(toolName, opLevelParams, rootDoc, compactor, byKey);
+		collectParameters(toolName, pathLevelParams, rootDoc, compactor, byKey, parameterSchemas);
+		collectParameters(toolName, opLevelParams, rootDoc, compactor, byKey, parameterSchemas);
 		return List.copyOf(byKey.values());
 	}
 
@@ -402,7 +414,8 @@ public class OpenApiCatalogLoader {
 	}
 
 	private void collectParameters(String toolName, JsonNode paramsNode, JsonNode rootDoc,
-			SelectiveSchemaCompactor compactor, Map<String, OpenApiParameterSpec> target) {
+			SelectiveSchemaCompactor compactor, Map<String, OpenApiParameterSpec> target,
+			Map<String, JsonNode> parameterSchemas) {
 		if (paramsNode == null || !paramsNode.isArray()) {
 			return;
 		}
@@ -457,9 +470,14 @@ public class OpenApiCatalogLoader {
 					? compactor.compact(param.get("schema"), rootDoc, toolName, location + "." + name)
 					: Map.of("type", "string");
 
-			String dedupKey = location + ":" + ("header".equals(location) ? name.toLowerCase(Locale.ROOT) : name);
+			String dedupKey = parameterKey(location, name);
 			target.put(dedupKey, new OpenApiParameterSpec(name, location, required, schema, style, explode));
+			parameterSchemas.put(dedupKey, param.get("schema"));
 		}
+	}
+
+	private static String parameterKey(String location, String name) {
+		return location + ":" + ("header".equals(location) ? name.toLowerCase(Locale.ROOT) : name);
 	}
 
 	private RequestBodyCompiled compileRequestBody(String serviceId, String toolName, JsonNode rawBodyNode,
@@ -492,7 +510,7 @@ public class OpenApiCatalogLoader {
 				? compactor.compact(selected.getValue().get("schema"), rootDoc, toolName, "body")
 				: Map.of("type", "object");
 
-		return new RequestBodyCompiled(selected.getKey(), required, schema);
+		return new RequestBodyCompiled(selected.getKey(), required, schema, selected.getValue().get("schema"));
 	}
 
 	private static Map.Entry<String, JsonNode> selectRequestBodyMedia(JsonNode contentNode) {
@@ -513,16 +531,17 @@ public class OpenApiCatalogLoader {
 		return structuredJson != null ? structuredJson : formEncoded;
 	}
 
-	private Map<String, Object> buildNestedInputSchema(List<OpenApiParameterSpec> params, RequestBodyCompiled body) {
+	private Map<String, Object> buildNestedInputSchema(List<OpenApiParameterSpec> params, RequestBodyCompiled body,
+			Function<OpenApiParameterSpec, Object> parameterSchema, Object bodySchema) {
 		Map<String, Object> topProperties = new LinkedHashMap<>();
 		List<String> topRequired = new ArrayList<>();
 
-		addParameterSection("path", params, "path", topProperties, topRequired);
-		addParameterSection("query", params, "query", topProperties, topRequired);
-		addParameterSection("headers", params, "header", topProperties, topRequired);
+		addParameterSection("path", params, "path", topProperties, topRequired, parameterSchema);
+		addParameterSection("query", params, "query", topProperties, topRequired, parameterSchema);
+		addParameterSection("headers", params, "header", topProperties, topRequired, parameterSchema);
 
 		if (body != null) {
-			topProperties.put("body", body.schema());
+			topProperties.put("body", bodySchema);
 			if (body.required()) {
 				topRequired.add("body");
 			}
@@ -539,7 +558,8 @@ public class OpenApiCatalogLoader {
 	}
 
 	private void addParameterSection(String sectionName, List<OpenApiParameterSpec> params, String location,
-			Map<String, Object> topProperties, List<String> topRequired) {
+			Map<String, Object> topProperties, List<String> topRequired,
+			Function<OpenApiParameterSpec, Object> parameterSchema) {
 		Map<String, Object> sectionProps = new LinkedHashMap<>();
 		List<String> sectionRequired = new ArrayList<>();
 
@@ -547,7 +567,7 @@ public class OpenApiCatalogLoader {
 			if (!location.equals(param.location())) {
 				continue;
 			}
-			sectionProps.put(param.name(), param.schema());
+			sectionProps.put(param.name(), parameterSchema.apply(param));
 			if (param.required()) {
 				sectionRequired.add(param.name());
 			}
@@ -877,7 +897,8 @@ public class OpenApiCatalogLoader {
 		}
 	}
 
-	private record RequestBodyCompiled(String contentType, boolean required, Map<String, Object> schema) {
+	private record RequestBodyCompiled(String contentType, boolean required, Map<String, Object> schema,
+			JsonNode sourceSchema) {
 	}
 
 }
