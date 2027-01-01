@@ -25,18 +25,6 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
-/**
- * Conditional in-process background refresher for PostgreSQL-vaulted
- * {@code oauth2-authorization-code} tokens. Runs on a single daemon thread, selects due
- * candidates via a ciphertext-free projection, caps work at {@value #MAX_ROWS_PER_SWEEP}
- * rows per sweep, and delegates each refresh to
- * {@link OAuth2TokenCoordinator#refreshInBackground}.
- *
- * <p>
- * Stops at {@link #SHUTDOWN_PHASE} ({@code OAuth2TokenCoordinator.SHUTDOWN_PHASE + 100})
- * so in-flight background refreshes drain cleanly before {@link OAuth2TokenCoordinator}
- * begins rejecting work on {@code SIGTERM}.
- */
 @Component
 @ConditionalOnProperty(prefix = "apilink.oauth", name = "enabled", havingValue = "true")
 public class OAuth2BackgroundRefreshScheduler implements SmartLifecycle {
@@ -73,7 +61,6 @@ public class OAuth2BackgroundRefreshScheduler implements SmartLifecycle {
 
 	private final AtomicBoolean sweeping = new AtomicBoolean(false);
 
-	// Only the active sweep reads or updates the scan positions.
 	private RefreshPosition after;
 
 	private RefreshPosition through;
@@ -88,10 +75,6 @@ public class OAuth2BackgroundRefreshScheduler implements SmartLifecycle {
 		this(properties, tokenVault, tokenCoordinator, auditLogger, Clock.systemUTC());
 	}
 
-	/**
-	 * Visible for testing (including cross-module integration tests in
-	 * {@code apilink-server}); not part of the stable public API.
-	 */
 	public OAuth2BackgroundRefreshScheduler(ApiLinkProperties properties, TokenVault tokenVault,
 			OAuth2TokenCoordinator tokenCoordinator, AuditLogger auditLogger, Clock clock) {
 		this.properties = Objects.requireNonNull(properties, "properties must not be null");
@@ -101,15 +84,6 @@ public class OAuth2BackgroundRefreshScheduler implements SmartLifecycle {
 		this.clock = Objects.requireNonNull(clock, "clock must not be null");
 	}
 
-	/**
-	 * Runs one bounded sweep of due {@code ACTIVE} tokens. Returns the number of rows
-	 * attempted (excluding rows skipped because they were disabled, not due, in backoff,
-	 * or claimed by a peer).
-	 *
-	 * <p>
-	 * Visible for testing (including cross-module integration tests in
-	 * {@code apilink-server}); not part of the stable public API.
-	 */
 	public int runSweep() {
 		if (shuttingDown.get() || !properties.oauth().backgroundRefresh().isEnabled()
 				|| !sweeping.compareAndSet(false, true)) {

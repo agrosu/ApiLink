@@ -114,8 +114,6 @@ class OpenApiCatalogLoaderTest {
 			assertThat(catalog.keySet()).containsExactlyInAnyOrder("catalog__getCategory", "catalog__get_catalog_items",
 					"catalog__searchCatalog", "catalog__submitForm");
 
-			// 1. Path-level parameter inheritance + operation-level override +
-			// description truncation
 			OpenApiOperationSpec getCategory = catalog.get("catalog__getCategory");
 			assertThat(getCategory.actionType()).isEqualTo(ActionType.READ);
 			assertThat(getCategory.description()).hasSize(200).endsWith("...");
@@ -133,8 +131,6 @@ class OpenApiCatalogLoaderTest {
 				.containsEntry("description", "Operation-level override flag")
 				.doesNotContainKey("examples");
 
-			// 2. Fallback naming when operationId is omitted + inherited path-level
-			// parameter
 			OpenApiOperationSpec listItems = catalog.get("catalog__get_catalog_items");
 			assertThat(listItems.actionType()).isEqualTo(ActionType.READ);
 			Map<String, Object> listItemsProps = (Map<String, Object>) listItems.inputJsonSchema().get("properties");
@@ -142,8 +138,6 @@ class OpenApiCatalogLoaderTest {
 				.get("query")).get("properties")).get("locale");
 			assertThat(localeSchema).containsEntry("type", "string").containsEntry("default", "en-US");
 
-			// 3. POST-as-READ override + allOf merge + circular $ref compaction + OAS 3.1
-			// type array + nullable anyOf
 			OpenApiOperationSpec searchCatalog = catalog.get("catalog__searchCatalog");
 			assertThat(searchCatalog.actionType()).isEqualTo(ActionType.READ);
 			assertThat(searchCatalog.requestBodyContentType()).isEqualTo("application/json");
@@ -166,14 +160,12 @@ class OpenApiCatalogLoaderTest {
 				.containsEntry("maximum", 100L);
 			assertThat((Map<String, Object>) bodyProps.get("parent")).containsExactly(Map.entry("type", "object"));
 
-			// 4. application/x-www-form-urlencoded WRITE tool
 			OpenApiOperationSpec submitForm = catalog.get("catalog__submitForm");
 			assertThat(submitForm.actionType()).isEqualTo(ActionType.WRITE);
 			assertThat(submitForm.requestBodyContentType()).isEqualTo("application/x-www-form-urlencoded");
 			assertThat(submitForm.requestBodyRequired()).isTrue();
 			assertThat((List<String>) submitForm.inputJsonSchema().get("required")).containsExactly("body");
 
-			// 5. Verify WARN emitted for POST-as-READ override and enabled WRITE tools
 			assertThat(appender.list).anyMatch(e -> e.getLevel() == Level.WARN
 					&& e.getFormattedMessage().contains("POST operations explicitly overridden to READ"));
 			assertThat(appender.list).anyMatch(e -> e.getLevel() == Level.WARN
@@ -380,20 +372,16 @@ class OpenApiCatalogLoaderTest {
 					.get("properties")).get("body");
 				Map<String, Object> bodyProps = (Map<String, Object>) body.get("properties");
 
-				// 1. Two-branch oneOf preserved with discriminator.propertyName
 				Map<String, Object> methodSchema = (Map<String, Object>) bodyProps.get("method");
 				assertThat(methodSchema).containsKey("oneOf").containsKey("discriminator");
 				assertThat((List<Map<String, Object>>) methodSchema.get("oneOf")).hasSize(2);
 				assertThat((Map<String, Object>) methodSchema.get("discriminator")).containsEntry("propertyName",
 						"type");
 
-				// 2. Two-branch anyOf preserved
 				Map<String, Object> metadataSchema = (Map<String, Object>) bodyProps.get("metadata");
 				assertThat(metadataSchema).containsKey("anyOf");
 				assertThat((List<Map<String, Object>>) metadataSchema.get("anyOf")).hasSize(2);
 
-				// 3. >8 branches falls back to {"type": "object"} with structured WARN
-				// containing tool_name and field_path
 				Map<String, Object> oversizedSchema = (Map<String, Object>) bodyProps.get("oversizedUnion");
 				assertThat(oversizedSchema).containsExactly(Map.entry("type", "object"));
 				assertThat(appender.list).anySatisfy(event -> {
@@ -404,8 +392,6 @@ class OpenApiCatalogLoaderTest {
 								&& String.valueOf(kv.value).contains("oversizedUnion"));
 				});
 
-				// 4. End-to-end ToolInvocationPipeline schema validation accepts valid
-				// Card/Bank and rejects invalid union
 				tools.jackson.databind.ObjectMapper mapper = new tools.jackson.databind.ObjectMapper();
 				OpenApiConnector mockConnector = org.mockito.Mockito.mock(OpenApiConnector.class);
 				org.mockito.Mockito.when(mockConnector.activeToolNames())
@@ -434,7 +420,6 @@ class OpenApiCatalogLoaderTest {
 				io.github.agrosu.apilink.spi.ExecutionContext ctx = new io.github.agrosu.apilink.spi.ExecutionContext(
 						"default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
 
-				// Valid card payment
 				io.github.agrosu.apilink.gateway.InvocationResult cardRes = pipeline
 					.invoke(new io.github.agrosu.apilink.spi.ToolCall("payments__createPayment", "payments",
 							Map.of("body",
@@ -442,15 +427,12 @@ class OpenApiCatalogLoaderTest {
 							ctx));
 				assertThat(cardRes).isInstanceOf(io.github.agrosu.apilink.gateway.InvocationResult.Completed.class);
 
-				// Valid bank payment
 				io.github.agrosu.apilink.gateway.InvocationResult bankRes = pipeline.invoke(
 						new io.github.agrosu.apilink.spi.ToolCall("payments__createPayment", "payments", Map.of("body",
 								Map.of("method", Map.of("type", "bank", "routingNumber", "110000000"), "metadata", 42)),
 								ctx));
 				assertThat(bankRes).isInstanceOf(io.github.agrosu.apilink.gateway.InvocationResult.Completed.class);
 
-				// Invalid union payload (missing required field for either branch) ->
-				// INVALID_ARGUMENTS
 				io.github.agrosu.apilink.gateway.InvocationResult invalidRes = pipeline
 					.invoke(new io.github.agrosu.apilink.spi.ToolCall("payments__createPayment", "payments",
 							Map.of("body",
@@ -562,14 +544,12 @@ class OpenApiCatalogLoaderTest {
 			io.github.agrosu.apilink.spi.ExecutionContext ctx = new io.github.agrosu.apilink.spi.ExecutionContext(
 					"default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
 
-			// Valid strictly inside bounds
 			io.github.agrosu.apilink.gateway.InvocationResult valid = pipeline
 				.invoke(new io.github.agrosu.apilink.spi.ToolCall("payments__setLimits", "payments", Map.of("body",
 						Map.of("strictPositive", 1, "inclusiveMin", 0, "strictBelowMax", 99.5, "oas31Numeric", 6)),
 						ctx));
 			assertThat(valid).isInstanceOf(io.github.agrosu.apilink.gateway.InvocationResult.Completed.class);
 
-			// Violates OAS 3.0 exclusiveMinimum: true (0 is NOT > 0) -> INVALID_ARGUMENTS
 			io.github.agrosu.apilink.gateway.InvocationResult zeroViolatesExclusiveMin = pipeline
 				.invoke(new io.github.agrosu.apilink.spi.ToolCall("payments__setLimits", "payments", Map.of("body",
 						Map.of("strictPositive", 0, "inclusiveMin", 0, "strictBelowMax", 99.5, "oas31Numeric", 6)),
@@ -579,8 +559,6 @@ class OpenApiCatalogLoaderTest {
 			assertThat(((io.github.agrosu.apilink.gateway.InvocationResult.Denied) zeroViolatesExclusiveMin).code())
 				.isEqualTo(io.github.agrosu.apilink.spi.ApiLinkException.ErrorCode.INVALID_ARGUMENTS);
 
-			// Violates OAS 3.0 exclusiveMaximum: true (100 is NOT < 100) ->
-			// INVALID_ARGUMENTS
 			io.github.agrosu.apilink.gateway.InvocationResult maxViolatesExclusiveMax = pipeline
 				.invoke(new io.github.agrosu.apilink.spi.ToolCall("payments__setLimits", "payments", Map.of("body",
 						Map.of("strictPositive", 1, "inclusiveMin", 0, "strictBelowMax", 100, "oas31Numeric", 6)),
@@ -680,33 +658,24 @@ class OpenApiCatalogLoaderTest {
 				.get("properties")).get("body");
 			Map<String, Object> bodyProps = (Map<String, Object>) body.get("properties");
 
-			// 1. allOf wrapping $ref preserves enum, default, type, and parent
-			// description
 			Map<String, Object> statusSchema = (Map<String, Object>) bodyProps.get("status");
 			assertThat(statusSchema).containsEntry("type", "string")
 				.containsEntry("description", "Overridden status description")
 				.containsEntry("default", "OPEN");
 			assertThat((List<Object>) statusSchema.get("enum")).containsExactly("OPEN", "CLOSED");
 
-			// 2. allOf preserves additionalProperties: false and array items
 			assertThat((Map<String, Object>) bodyProps.get("strictObj")).containsEntry("additionalProperties", false);
 			assertThat((Map<String, Object>) bodyProps.get("tagsAllOf")).containsEntry("type", "array")
 				.containsKey("items");
 
-			// 3. OAS 3.1 multi-type array preserved as List<String> (not collapsed to
-			// "object")
 			assertThat(((Map<String, Object>) bodyProps.get("flexibleId")).get("type"))
 				.isEqualTo(List.of("string", "integer"));
 
-			// 4. Complex array/object enum & const values compiled without
-			// JsonNodeException
 			assertThat((List<Object>) ((Map<String, Object>) bodyProps.get("complexEnum")).get("enum"))
 				.containsExactly(List.of("x", 1L), Map.of("k", "v"));
 			assertThat(((Map<String, Object>) bodyProps.get("complexConst")).get("const"))
 				.isEqualTo(Map.of("nested", List.of(1L, 2L)));
 
-			// 5. compactUnion preserves sibling type, properties, required, and
-			// additionalProperties
 			Map<String, Object> unionSchema = (Map<String, Object>) bodyProps.get("parentWithUnion");
 			assertThat(unionSchema).containsEntry("type", "object")
 				.containsEntry("additionalProperties", false)
@@ -714,7 +683,6 @@ class OpenApiCatalogLoaderTest {
 				.containsKey("properties");
 			assertThat((List<String>) unionSchema.get("required")).containsExactly("commonId");
 
-			// 6. Validate multi-type array end-to-end through ToolInvocationPipeline
 			tools.jackson.databind.ObjectMapper mapper = new tools.jackson.databind.ObjectMapper();
 			OpenApiConnector mockConnector = org.mockito.Mockito.mock(OpenApiConnector.class);
 			org.mockito.Mockito.when(mockConnector.activeToolNames())
@@ -747,11 +715,9 @@ class OpenApiCatalogLoaderTest {
 			assertThat(pipeline.invoke(new io.github.agrosu.apilink.spi.ToolCall("payments__createItem", "payments",
 					Map.of("body", Map.of("flexibleId", 42)), ctx)))
 				.isInstanceOf(io.github.agrosu.apilink.gateway.InvocationResult.Completed.class);
-			// Invalid enum value rejected because allOf preserved enum!
 			assertThat(pipeline.invoke(new io.github.agrosu.apilink.spi.ToolCall("payments__createItem", "payments",
 					Map.of("body", Map.of("status", "INVALID_STATUS")), ctx)))
 				.isInstanceOf(io.github.agrosu.apilink.gateway.InvocationResult.Denied.class);
-			// Boolean rejected by ["string", "integer"]!
 			assertThat(pipeline.invoke(new io.github.agrosu.apilink.spi.ToolCall("payments__createItem", "payments",
 					Map.of("body", Map.of("flexibleId", true)), ctx)))
 				.isInstanceOf(io.github.agrosu.apilink.gateway.InvocationResult.Denied.class);
@@ -804,8 +770,6 @@ class OpenApiCatalogLoaderTest {
 	@SuppressWarnings("unchecked")
 	void rejectsExternalRefBeyondMaxDepthPreservesRefSiblingDescriptionDecodesPointerAndMergesHeadersCaseInsensitively()
 			throws Exception {
-		// 1. External $ref buried at depth 9 (> MAX_DEPTH = 8) must still fail boot
-		// closed
 		String deepExternalRefSpec = """
 				openapi: "3.1.0"
 				info: { title: Deep Ref, version: "1.0.0" }
@@ -854,8 +818,6 @@ class OpenApiCatalogLoaderTest {
 			Files.deleteIfExists(deepFile);
 		}
 
-		// 2. Percent-encoded local $ref, OAS 3.1 sibling description on $ref, and
-		// case-insensitive header merge
 		String refAndHeaderSpec = """
 				openapi: "3.1.0"
 				info: { title: Ref And Headers, version: "1.0.0" }
@@ -892,8 +854,6 @@ class OpenApiCatalogLoaderTest {
 			OpenApiOperationSpec op = new OpenApiCatalogLoader(props, new DefaultResourceLoader()).loadAll()
 				.get("payments__getRecords");
 			assertThat(op).isNotNull();
-			// Case-insensitive header dedup merges X-Tenant and x-tenant into a single
-			// header parameter
 			assertThat(op.parameters()).hasSize(1);
 			assertThat(op.parameters().getFirst().required()).isTrue();
 			assertThat(op.parameters().getFirst().schema()).containsEntry("type", "string")
@@ -907,8 +867,6 @@ class OpenApiCatalogLoaderTest {
 
 	@Test
 	void parsesJsonSpecsViaJsonMapperIncludingBomAndMultiMegabyteSpec() throws Exception {
-		// Build a >2 MiB OpenAPI 3.0 JSON spec with UTF-8 BOM + unused schemas to verify
-		// JsonMapper fast-path
 		StringBuilder sb = new StringBuilder(2_300_000);
 		sb.append("{\"openapi\":\"3.0.3\",\"info\":{\"title\":\"Large JSON Spec\",\"version\":\"1.0.0\"},");
 		sb.append("\"paths\":{\"/tweets\":{\"get\":{\"operationId\":\"listTweets\",\"parameters\":[");
@@ -1067,8 +1025,6 @@ class OpenApiCatalogLoaderTest {
 			Files.write(tempSpec, bytes);
 			String sha = OpenApiCatalogLoader.sha256Hex(bytes);
 
-			// 1. Sanitization + explicit alias + +json bodies + valid service-local
-			// projection
 			ApiLinkProperties validProps = propertiesForSpec(tempSpec.toUri().toString(), sha,
 					new ApiLinkProperties.ExposeConfig(
 							List.of("repos/get", "repos/update", "v1.customers.list", "v1.customers.create"), List.of(),
@@ -1088,7 +1044,6 @@ class OpenApiCatalogLoaderTest {
 			assertThat(catalog.get("payments__createCustomer").requestBodyContentType())
 				.isEqualTo("application/vnd.api+json");
 
-			// 2. Empty sanitized operationId fails closed recommending tool-name-aliases
 			ApiLinkProperties emptyIdProps = propertiesForSpec(tempSpec.toUri().toString(), sha,
 					new ApiLinkProperties.ExposeConfig(List.of("///"), List.of(), List.of()));
 			assertThatThrownBy(() -> new OpenApiCatalogLoader(emptyIdProps, new DefaultResourceLoader()).loadAll())
@@ -1096,8 +1051,6 @@ class OpenApiCatalogLoaderTest {
 				.hasMessageContaining("sanitizes to an empty tool name")
 				.hasMessageContaining("tool-name-aliases");
 
-			// 3. Pre-filter collision between GET repos/get and un-opted POST repos.get
-			// fails closed!
 			ApiLinkProperties collisionProps = propertiesForSpec(tempSpec.toUri().toString(), sha,
 					new ApiLinkProperties.ExposeConfig(List.of("repos/get", "repos.get"), List.of(), List.of()));
 			assertThatThrownBy(() -> new OpenApiCatalogLoader(collisionProps, new DefaultResourceLoader()).loadAll())
@@ -1106,7 +1059,6 @@ class OpenApiCatalogLoaderTest {
 				.hasMessageContaining("repos/get")
 				.hasMessageContaining("repos.get");
 
-			// 4. Alias targeting un-opted WRITE fails closed
 			ApiLinkProperties unoptedWriteAlias = propertiesForSpec(tempSpec.toUri().toString(), sha,
 					new ApiLinkProperties.ExposeConfig(List.of("repos/get", "repos/update"), List.of(), List.of(),
 							List.of(new ApiLinkProperties.ToolNameAlias("repos/update", "patchRepo")), Map.of()));
@@ -1114,7 +1066,6 @@ class OpenApiCatalogLoaderTest {
 				.isInstanceOf(IllegalStateException.class)
 				.hasMessageContaining("un-opted WRITE");
 
-			// 5. Dangling / cross-service response-projections key fails closed
 			ApiLinkProperties danglingProj = propertiesForSpec(tempSpec.toUri().toString(), sha,
 					new ApiLinkProperties.ExposeConfig(List.of("v1.customers.list"), List.of(), List.of(), List.of(),
 							Map.of("other_service__getRepo",

@@ -1,9 +1,5 @@
 package io.github.agrosu.apilink.spi;
 
-/**
- * Per-service rate limiter SPI enforcing read quotas and atomic multi-bandwidth write
- * budgets.
- */
 public interface RateLimiter {
 
 	RateLimitDecision tryConsume(OwnerServiceKey key, ActionType actionType);

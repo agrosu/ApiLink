@@ -12,28 +12,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.web.util.UriUtils;
 import tools.jackson.databind.JsonNode;
 
-/**
- * Pure Jackson 3 ({@link JsonNode}) OpenAPI 3.0 / 3.1 schema compactor executed strictly
- * on allowlisted active operations at startup:
- * <ul>
- * <li>Enforces local-only {@code #/} {@code $ref} pointers (rejecting external URLs/files
- * at boot).</li>
- * <li>Caps recursion at {@code maxDepth = 8} with {@code {"type": "object"}} fallback on
- * cycles/depth.</li>
- * <li>Merges {@code allOf} sub-schemas, normalizes OAS 3.1 {@code type: ["T", "null"]}
- * arrays, collapses single-branch nullable {@code anyOf}/{@code oneOf} unions, and
- * preserves bounded multi-branch {@code oneOf}/{@code anyOf} unions up to
- * {@value #MAX_UNION_BRANCHES} branches.</li>
- * <li>Strips {@code examples}/{@code externalDocs} and truncates descriptions to
- * {@code maxDescriptionChars}.</li>
- * </ul>
- */
 public final class SelectiveSchemaCompactor {
 
 	public static final int MAX_DEPTH = 8;
@@ -48,6 +33,11 @@ public final class SelectiveSchemaCompactor {
 
 	private static final Set<String> NUMERIC_BOUND_KEYWORDS = Set.of("minimum", "maximum", "exclusiveMinimum",
 			"exclusiveMaximum");
+
+	private static final List<String> ALL_OF_PRESERVED_KEYS = List.of("enum", "const", "items", "default", "oneOf",
+			"anyOf", "discriminator");
+
+	private static final Pattern WHITESPACE_RUN = Pattern.compile("\\s+");
 
 	private final int maxDescriptionChars;
 
@@ -71,11 +61,6 @@ public final class SelectiveSchemaCompactor {
 				fieldPath == null ? "" : fieldPath);
 	}
 
-	/**
-	 * Resolves a local {@code #/} {@code $ref} chain on any OpenAPI node (e.g.,
-	 * parameter, requestBody, or schema), failing closed if any external/non-local
-	 * reference is encountered.
-	 */
 	public JsonNode resolveLocalRef(JsonNode node, JsonNode rootDoc) {
 		if (node == null || !node.isObject() || !node.has("$ref")) {
 			return node;
@@ -97,7 +82,7 @@ public final class SelectiveSchemaCompactor {
 		if (description == null || description.isBlank()) {
 			return "";
 		}
-		String normalized = description.replaceAll("\\s+", " ").trim();
+		String normalized = WHITESPACE_RUN.matcher(description).replaceAll(" ").trim();
 		if (normalized.length() <= maxDescriptionChars) {
 			return normalized;
 		}
@@ -112,8 +97,6 @@ public final class SelectiveSchemaCompactor {
 		if (schemaNode == null || !schemaNode.isObject()) {
 			return Map.of("type", "object");
 		}
-		// Always enforce local-only $ref invariant even at MAX_DEPTH so external $refs
-		// fail boot closed
 		if (schemaNode.has("$ref")) {
 			String ref = schemaNode.get("$ref").asString();
 			validateLocalRef(ref);
@@ -263,15 +246,82 @@ public final class SelectiveSchemaCompactor {
 
 	private Map<String, Object> compactAllOf(JsonNode schemaNode, JsonNode rootDoc, int depth, Set<String> activeRefs,
 			String toolName, String fieldPath) {
-		Map<String, Object> mergedProperties = new LinkedHashMap<>();
-		Set<String> mergedRequired = new LinkedHashSet<>();
-		Object resolvedType = null;
-		String fallbackDescription = null;
-		Map<String, Object> out = new LinkedHashMap<>();
-
+		AllOfAccumulator acc = new AllOfAccumulator();
 		for (JsonNode member : schemaNode.get("allOf")) {
 			Map<String, Object> compacted = compactInternal(member, rootDoc, depth + 1, activeRefs, toolName,
 					fieldPath);
+			acc.mergeMember(compacted);
+		}
+		mergeAllOfParentFields(schemaNode, acc, rootDoc, depth, activeRefs, toolName, fieldPath);
+		return finalizeAllOfSchema(schemaNode, acc);
+	}
+
+	private void mergeAllOfParentFields(JsonNode schemaNode, AllOfAccumulator acc, JsonNode rootDoc, int depth,
+			Set<String> activeRefs, String toolName, String fieldPath) {
+		if (schemaNode.has("properties") && schemaNode.get("properties").isObject()) {
+			for (Map.Entry<String, JsonNode> entry : schemaNode.get("properties").properties()) {
+				String childPath = fieldPath.isEmpty() ? entry.getKey() : fieldPath + "." + entry.getKey();
+				acc.mergedProperties.put(entry.getKey(),
+						compactInternal(entry.getValue(), rootDoc, depth + 1, activeRefs, toolName, childPath));
+			}
+		}
+		if (schemaNode.has("required") && schemaNode.get("required").isArray()) {
+			for (JsonNode req : schemaNode.get("required")) {
+				if (req.isString() && !req.asString().isBlank()) {
+					acc.mergedRequired.add(req.asString());
+				}
+			}
+		}
+		copyEnumConstDefault(schemaNode, acc.out);
+		copyItemsKeyword(schemaNode, acc.out, rootDoc, depth, activeRefs, toolName, fieldPath);
+		copyAdditionalProperties(schemaNode, acc.out, rootDoc, depth, activeRefs, toolName, fieldPath);
+		applyNumericBounds(schemaNode, acc.out);
+	}
+
+	private Map<String, Object> finalizeAllOfSchema(JsonNode schemaNode, AllOfAccumulator acc) {
+		if (!acc.mergedProperties.isEmpty()) {
+			acc.out.put("type", "object");
+		}
+		else if (acc.resolvedType != null) {
+			acc.out.put("type", acc.resolvedType);
+		}
+		else if (acc.out.containsKey("items")) {
+			acc.out.put("type", "array");
+		}
+		else if (!hasUnionOrLiteralConstraint(acc.out)) {
+			acc.out.put("type", "object");
+		}
+		addDescriptionIfPresent(schemaNode, acc.out);
+		if (!acc.out.containsKey("description") && acc.fallbackDescription != null) {
+			acc.out.put("description", acc.fallbackDescription);
+		}
+		if (!acc.mergedProperties.isEmpty()) {
+			acc.out.put("properties", Collections.unmodifiableMap(acc.mergedProperties));
+		}
+		if (!acc.mergedRequired.isEmpty()) {
+			acc.out.put("required", List.copyOf(acc.mergedRequired));
+		}
+		return Collections.unmodifiableMap(acc.out);
+	}
+
+	private static boolean hasUnionOrLiteralConstraint(Map<String, Object> schema) {
+		return schema.containsKey("oneOf") || schema.containsKey("anyOf") || schema.containsKey("enum")
+				|| schema.containsKey("const");
+	}
+
+	private static final class AllOfAccumulator {
+
+		final Map<String, Object> mergedProperties = new LinkedHashMap<>();
+
+		final Set<String> mergedRequired = new LinkedHashSet<>();
+
+		final Map<String, Object> out = new LinkedHashMap<>();
+
+		Object resolvedType;
+
+		String fallbackDescription;
+
+		void mergeMember(Map<String, Object> compacted) {
 			Object memberType = compacted.get("type");
 			if (memberType != null && resolvedType == null) {
 				resolvedType = memberType;
@@ -279,14 +329,12 @@ public final class SelectiveSchemaCompactor {
 			if (fallbackDescription == null && compacted.get("description") instanceof String desc && !desc.isEmpty()) {
 				fallbackDescription = desc;
 			}
-			Object memberProps = compacted.get("properties");
-			if (memberProps instanceof Map<?, ?> propMap) {
+			if (compacted.get("properties") instanceof Map<?, ?> propMap) {
 				for (Map.Entry<?, ?> e : propMap.entrySet()) {
 					mergedProperties.put(String.valueOf(e.getKey()), e.getValue());
 				}
 			}
-			Object memberReq = compacted.get("required");
-			if (memberReq instanceof List<?> reqList) {
+			if (compacted.get("required") instanceof List<?> reqList) {
 				for (Object r : reqList) {
 					mergedRequired.add(String.valueOf(r));
 				}
@@ -296,8 +344,7 @@ public final class SelectiveSchemaCompactor {
 					out.put(keyword, compacted.get(keyword));
 				}
 			}
-			for (String preservedKey : List.of("enum", "const", "items", "default", "oneOf", "anyOf",
-					"discriminator")) {
+			for (String preservedKey : ALL_OF_PRESERVED_KEYS) {
 				if (compacted.containsKey(preservedKey) && !out.containsKey(preservedKey)) {
 					out.put(preservedKey, compacted.get(preservedKey));
 				}
@@ -310,50 +357,6 @@ public final class SelectiveSchemaCompactor {
 			}
 		}
 
-		if (schemaNode.has("properties") && schemaNode.get("properties").isObject()) {
-			for (Map.Entry<String, JsonNode> entry : schemaNode.get("properties").properties()) {
-				String childPath = fieldPath.isEmpty() ? entry.getKey() : fieldPath + "." + entry.getKey();
-				mergedProperties.put(entry.getKey(),
-						compactInternal(entry.getValue(), rootDoc, depth + 1, activeRefs, toolName, childPath));
-			}
-		}
-		if (schemaNode.has("required") && schemaNode.get("required").isArray()) {
-			for (JsonNode req : schemaNode.get("required")) {
-				if (req.isString() && !req.asString().isBlank()) {
-					mergedRequired.add(req.asString());
-				}
-			}
-		}
-		copyEnumConstDefault(schemaNode, out);
-		copyItemsKeyword(schemaNode, out, rootDoc, depth, activeRefs, toolName, fieldPath);
-		copyAdditionalProperties(schemaNode, out, rootDoc, depth, activeRefs, toolName, fieldPath);
-
-		applyNumericBounds(schemaNode, out);
-
-		if (!mergedProperties.isEmpty()) {
-			out.put("type", "object");
-		}
-		else if (resolvedType != null) {
-			out.put("type", resolvedType);
-		}
-		else if (out.containsKey("items")) {
-			out.put("type", "array");
-		}
-		else if (!out.containsKey("oneOf") && !out.containsKey("anyOf") && !out.containsKey("enum")
-				&& !out.containsKey("const")) {
-			out.put("type", "object");
-		}
-		addDescriptionIfPresent(schemaNode, out);
-		if (!out.containsKey("description") && fallbackDescription != null) {
-			out.put("description", fallbackDescription);
-		}
-		if (!mergedProperties.isEmpty()) {
-			out.put("properties", Collections.unmodifiableMap(mergedProperties));
-		}
-		if (!mergedRequired.isEmpty()) {
-			out.put("required", List.copyOf(mergedRequired));
-		}
-		return Collections.unmodifiableMap(out);
 	}
 
 	private Map<String, Object> compactUnion(JsonNode parentNode, String unionKeyword, JsonNode unionArray,
@@ -504,7 +507,7 @@ public final class SelectiveSchemaCompactor {
 	}
 
 	private static JsonNode lookupJsonPointer(JsonNode rootDoc, String ref) {
-		String pointerPath = ref.substring(1); // strip leading '#'
+		String pointerPath = ref.substring(1);
 		String[] segments = pointerPath.split("/", -1);
 		JsonNode current = rootDoc;
 		for (int i = 1; i < segments.length; i++) {
@@ -550,8 +553,6 @@ public final class SelectiveSchemaCompactor {
 		boolean hasNumericInclusive = inclusiveNode != null && inclusiveNode.isNumber();
 
 		if (exclusiveNode != null && exclusiveNode.isBoolean()) {
-			// OAS 3.0 (Draft 4) boolean exclusiveMinimum/exclusiveMaximum -> Draft
-			// 2020-12 numeric form
 			if (exclusiveNode.booleanValue()) {
 				if (hasNumericInclusive) {
 					out.remove(inclusiveKeyword);

@@ -1,9 +1,5 @@
 package io.github.agrosu.apilink.http;
 
-/**
- * Thrown by {@link BoundedStreamReader} when an upstream response exceeds the configured
- * hard byte ceiling ({@code max-response-read-bytes}).
- */
 public final class ResponseTooLargeException extends RuntimeException {
 
 	private final int maxBytes;

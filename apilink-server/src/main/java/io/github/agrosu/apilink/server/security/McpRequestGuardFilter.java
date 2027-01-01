@@ -29,18 +29,6 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
-/**
- * Non-{@code @Component} security guard filter instantiated inside {@link SecurityConfig}
- * on the {@code /mcp/**} chain. Enforces:
- * <ul>
- * <li>Optional {@code Origin} allowlist (rejects cross-origin browser requests with
- * {@code 403})</li>
- * <li>Bounded inbound body reading up to {@code mcp-max-request-bytes} (including chunked
- * requests, returning {@code 413} on breach)</li>
- * <li>Reusable-body {@link HttpServletRequestWrapper} and JSON-RPC metadata extraction
- * into request attributes for downstream audit and MCP transport context extraction</li>
- * </ul>
- */
 public final class McpRequestGuardFilter extends OncePerRequestFilter {
 
 	public static final String ATTR_CORRELATION_ID = McpRequestAttributes.ATTR_CORRELATION_ID;
@@ -81,8 +69,6 @@ public final class McpRequestGuardFilter extends OncePerRequestFilter {
 		String correlationId = resolveCorrelationId(request);
 		request.setAttribute(ATTR_CORRELATION_ID, correlationId);
 
-		// 1. Enforce Origin allowlist (fail-closed on duplicate, blank, or unlisted
-		// Origin headers)
 		Enumeration<String> origins = request.getHeaders(HttpHeaders.ORIGIN);
 		if (origins != null && origins.hasMoreElements()) {
 			String firstOrigin = origins.nextElement();
@@ -97,7 +83,6 @@ public final class McpRequestGuardFilter extends OncePerRequestFilter {
 			}
 		}
 
-		// 2. Fast-fail on Content-Length exceeding maxRequestBytes
 		long declaredLength = request.getContentLengthLong();
 		if (declaredLength > maxRequestBytes) {
 			auditLogger.logAuthRejected(request.getRequestURI(), HTTP_PAYLOAD_TOO_LARGE, "MCP_PAYLOAD_TOO_LARGE",
@@ -106,8 +91,6 @@ public final class McpRequestGuardFilter extends OncePerRequestFilter {
 			return;
 		}
 
-		// 3. Read stream bounded to maxRequestBytes (handles chunked requests without
-		// Content-Length)
 		byte[] bodyBytes = readBounded(request.getInputStream(), maxRequestBytes);
 		if (bodyBytes == null) {
 			auditLogger.logAuthRejected(request.getRequestURI(), HTTP_PAYLOAD_TOO_LARGE, "MCP_PAYLOAD_TOO_LARGE",
@@ -116,10 +99,8 @@ public final class McpRequestGuardFilter extends OncePerRequestFilter {
 			return;
 		}
 
-		// 4. Parse JSON-RPC metadata into request attributes
 		extractJsonRpcAttributes(bodyBytes, request);
 
-		// 5. Wrap request so downstream Spring AI transport can read the cached body
 		CachedBodyHttpServletRequest wrapped = new CachedBodyHttpServletRequest(request, bodyBytes);
 		filterChain.doFilter(wrapped, response);
 	}
@@ -150,7 +131,6 @@ public final class McpRequestGuardFilter extends OncePerRequestFilter {
 			}
 		}
 		catch (RuntimeException ignored) {
-			// Leave malformed JSON to the MCP transport JSON-RPC error handler
 		}
 	}
 
@@ -172,11 +152,6 @@ public final class McpRequestGuardFilter extends OncePerRequestFilter {
 		return out.toByteArray();
 	}
 
-	/**
-	 * Resolves and sanitizes an inbound {@code X-Correlation-Id} header (stripping
-	 * control characters and capping length at 128 chars), generating a random UUID when
-	 * absent or blank.
-	 */
 	public static String resolveCorrelationId(HttpServletRequest request) {
 		return AuditLogger.resolveCorrelationId(request == null ? null : request.getHeader("X-Correlation-Id"));
 	}
@@ -224,7 +199,6 @@ public final class McpRequestGuardFilter extends OncePerRequestFilter {
 
 				@Override
 				public void setReadListener(ReadListener readListener) {
-					// Synchronous Tomcat servlet transport
 				}
 
 				@Override

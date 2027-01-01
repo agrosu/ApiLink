@@ -4,9 +4,6 @@ import java.util.Objects;
 
 import io.github.agrosu.apilink.spi.ApiLinkException;
 
-/**
- * Outcome of executing a tool call through {@link ToolInvocationPipeline}.
- */
 public sealed interface InvocationResult permits InvocationResult.Completed, InvocationResult.Denied {
 
 	record Completed(String jsonBody, boolean truncated, int redactionCount) implements InvocationResult {

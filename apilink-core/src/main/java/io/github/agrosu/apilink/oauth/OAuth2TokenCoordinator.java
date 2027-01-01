@@ -1,10 +1,8 @@
 package io.github.agrosu.apilink.oauth;
 
-import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -16,8 +14,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.agrosu.apilink.config.ApiLinkProperties;
 import io.github.agrosu.apilink.gateway.AuditLogger;
 import io.github.agrosu.apilink.http.SharedHttpClientConfig;
@@ -32,26 +28,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.http.HttpHeaders;
-import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Service;
 
-/**
- * Single-flight, non-blocking OAuth 2.0 token coordinator:
- * <ul>
- * <li>Lock-free hot reads for valid tokens beyond {@code refresh-skew-seconds}.</li>
- * <li>Fixed 256-stripe {@link ReentrantLock} ({@code tryLock(10s)}) plus PostgreSQL
- * per-row refresh leasing with Tx 1 / HTTP / Tx 2 owner-checked CAS (up to 3 Tx 2
- * retries: 100ms, 200ms, 400ms) so DB connections are never held across HTTP and multiple
- * instances never spend the same rotating refresh token concurrently.</li>
- * <li>Shared refresh path for both request-time and in-process background keep-alive
- * refreshes.</li>
- * <li>30-second per-token-epoch cooldown on {@code 401} force-refreshes backed by a
- * bounded Caffeine cache.</li>
- * <li>{@link SmartLifecycle} {@link Phaser} drain at
- * {@code phase = Integer.MAX_VALUE - 1000} so ECS {@code SIGTERM} waits for in-flight Tx
- * 2 commits.</li>
- * </ul>
- */
-@Component
+@Service
 @ConditionalOnProperty(prefix = "apilink.oauth", name = "enabled", havingValue = "true")
 public class OAuth2TokenCoordinator implements SmartLifecycle {
 
@@ -97,9 +76,9 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 
 	private final long leaseSeconds;
 
-	private final ReentrantLock[] lockStripes;
+	private final StripedKeyLocks<OwnerServiceKey> lockStripes;
 
-	private final Cache<OwnerServiceKey, ForceRefreshEpoch> forceRefreshEpochs;
+	private final ForceRefreshCooldownCache<OwnerServiceKey> forceRefreshCooldown;
 
 	private final Phaser inFlightRefreshes = new Phaser(1);
 
@@ -114,20 +93,12 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 				UUID.randomUUID().toString(), DEFAULT_LEASE_SECONDS);
 	}
 
-	/**
-	 * Visible for testing (including cross-module integration tests in
-	 * {@code apilink-server}); not part of the stable public API.
-	 */
 	public OAuth2TokenCoordinator(ApiLinkProperties properties, TokenVault tokenVault, TokenCipher tokenCipher,
 			OAuth2TokenClient tokenClient, AuditLogger auditLogger, Clock clock) {
 		this(properties, tokenVault, tokenCipher, tokenClient, auditLogger, clock, UUID.randomUUID().toString(),
 				DEFAULT_LEASE_SECONDS);
 	}
 
-	/**
-	 * Visible for testing (including cross-module integration tests in
-	 * {@code apilink-server}); not part of the stable public API.
-	 */
 	public OAuth2TokenCoordinator(ApiLinkProperties properties, TokenVault tokenVault, TokenCipher tokenCipher,
 			OAuth2TokenClient tokenClient, AuditLogger auditLogger, Clock clock, String instanceId, long leaseSeconds) {
 		this.properties = Objects.requireNonNull(properties, "properties must not be null");
@@ -138,14 +109,8 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 		this.clock = Objects.requireNonNull(clock, "clock must not be null");
 		this.instanceId = Objects.requireNonNull(instanceId, "instanceId must not be null");
 		this.leaseSeconds = Math.max(1L, leaseSeconds);
-		this.lockStripes = new ReentrantLock[LOCK_STRIPE_COUNT];
-		for (int i = 0; i < LOCK_STRIPE_COUNT; i++) {
-			this.lockStripes[i] = new ReentrantLock();
-		}
-		this.forceRefreshEpochs = Caffeine.newBuilder()
-			.maximumSize(MAX_COOLDOWN_ENTRIES)
-			.expireAfterWrite(FORCE_REFRESH_COOLDOWN.multipliedBy(2))
-			.build();
+		this.lockStripes = new StripedKeyLocks<>(LOCK_STRIPE_COUNT);
+		this.forceRefreshCooldown = new ForceRefreshCooldownCache<>(MAX_COOLDOWN_ENTRIES, FORCE_REFRESH_COOLDOWN, null);
 	}
 
 	public String instanceId() {
@@ -156,7 +121,6 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 		Objects.requireNonNull(key, "key must not be null");
 		int refreshSkewSeconds = refreshSkewSeconds(key.serviceId());
 
-		// Lock-free hot-path read
 		OAuthTokenRecord record = requireActiveTokenOrFail(tokenVault.findToken(key), key);
 		if (isFreshBeyondSkew(record, refreshSkewSeconds)) {
 			return decryptAccessCredential(record);
@@ -170,68 +134,63 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 		Objects.requireNonNull(key, "key must not be null");
 		int refreshSkewSeconds = refreshSkewSeconds(key.serviceId());
 
-		// Cooldown guard against 401 refresh storms on the same token epoch
-		ForceRefreshEpoch lastEpoch = forceRefreshEpochs.getIfPresent(key);
-		if (lastEpoch != null && lastEpoch.version() == expectedVersion
-				&& Duration.between(lastEpoch.timestamp(), clock.instant()).compareTo(FORCE_REFRESH_COOLDOWN) < 0) {
+		if (forceRefreshCooldown.isInCooldown(key, expectedVersion, clock.instant())) {
 			OAuthTokenRecord current = requireActiveTokenOrFail(tokenVault.findToken(key), key);
 			if (current.version() != expectedVersion) {
 				return decryptAccessCredential(current);
 			}
-			throw ApiLinkException
-				.upstreamError("OAuth token force-refresh is in cooldown for service '" + key.serviceId() + "'", false);
+			throw cooldownException(key.serviceId());
 		}
 
 		return refreshSingleFlight(key, true, expectedVersion, refreshSkewSeconds);
 	}
 
-	/**
-	 * Executes a single-flight background keep-alive refresh for {@code key}. Reuses the
-	 * same per-key stripe lock, PostgreSQL row lease, encryption, Tx 2 retries, and error
-	 * classification as request-time refreshes. Honors row backoff and skips cleanly when
-	 * the row is no longer due or already leased by another instance.
-	 */
 	public BackgroundRefreshResult refreshInBackground(OwnerServiceKey key) {
 		Objects.requireNonNull(key, "key must not be null");
 		if (shuttingDown.get()) {
 			return BackgroundRefreshResult.skipped();
 		}
-
-		ApiLinkProperties.ServiceConfig service = properties.services().get(key.serviceId());
-		if (service == null || service.auth() == null || !service.auth().isOAuth2AuthorizationCode()) {
+		int keepAliveHours = resolveBackgroundKeepAliveHours(key.serviceId());
+		if (keepAliveHours <= 0) {
 			return BackgroundRefreshResult.skipped();
+		}
+
+		return withStripeLockAndPhaser(key, BackgroundRefreshResult.skipped(),
+				() -> refreshBackgroundUnderLock(key, keepAliveHours));
+	}
+
+	private int resolveBackgroundKeepAliveHours(String serviceId) {
+		ApiLinkProperties.ServiceConfig service = properties.services().get(serviceId);
+		if (service == null || service.auth() == null || !service.auth().isOAuth2AuthorizationCode()) {
+			return -1;
 		}
 		boolean globalEnabled = properties.oauth().backgroundRefresh().isEnabled();
 		if (!service.auth().effectiveBackgroundRefreshEnabled(globalEnabled)) {
+			return -1;
+		}
+		return service.auth().effectiveKeepAliveIntervalHours();
+	}
+
+	private BackgroundRefreshResult refreshBackgroundUnderLock(OwnerServiceKey key, int keepAliveHours) {
+		if (shuttingDown.get()) {
 			return BackgroundRefreshResult.skipped();
 		}
-		int keepAliveHours = service.auth().effectiveKeepAliveIntervalHours();
-
-		return withStripeLockAndPhaser(key, BackgroundRefreshResult.skipped(), () -> {
-			if (shuttingDown.get()) {
-				return BackgroundRefreshResult.skipped();
-			}
-
-			Optional<OAuthTokenStatusRecord> statusOpt = tokenVault.findTokenStatus(key);
-			if (statusOpt.isEmpty()) {
-				return BackgroundRefreshResult.skipped();
-			}
-			OAuthTokenStatusRecord statusRow = statusOpt.get();
-			if (statusRow.status() != OAuthTokenRecord.Status.ACTIVE || !statusRow.hasRefreshToken()) {
-				return BackgroundRefreshResult.skipped();
-			}
-			if (!isDueForBackgroundRefresh(statusRow.lastRefreshedAt(), statusRow.refreshTokenExpiresAt(),
-					keepAliveHours, clock.instant())) {
-				return BackgroundRefreshResult.skipped();
-			}
-
-			boolean claimed = tokenVault.tryClaimRefreshLease(key, statusRow.version(), instanceId, leaseSeconds, true);
-			if (!claimed) {
-				return BackgroundRefreshResult.skipped();
-			}
-
-			return executeBackgroundLeasedRefresh(key, statusRow);
-		});
+		Optional<OAuthTokenStatusRecord> statusOpt = tokenVault.findTokenStatus(key);
+		if (statusOpt.isEmpty()) {
+			return BackgroundRefreshResult.skipped();
+		}
+		OAuthTokenStatusRecord statusRow = statusOpt.get();
+		if (statusRow.status() != OAuthTokenRecord.Status.ACTIVE || !statusRow.hasRefreshToken()) {
+			return BackgroundRefreshResult.skipped();
+		}
+		if (!isDueForBackgroundRefresh(statusRow.lastRefreshedAt(), statusRow.refreshTokenExpiresAt(), keepAliveHours,
+				clock.instant())) {
+			return BackgroundRefreshResult.skipped();
+		}
+		if (!tokenVault.tryClaimRefreshLease(key, statusRow.version(), instanceId, leaseSeconds, true)) {
+			return BackgroundRefreshResult.skipped();
+		}
+		return executeBackgroundLeasedRefresh(key, statusRow);
 	}
 
 	private BackgroundRefreshResult executeBackgroundLeasedRefresh(OwnerServiceKey key,
@@ -247,29 +206,15 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 				return BackgroundRefreshResult.skipped();
 			}
 			if (!current.hasRefreshToken()) {
-				boolean marked = tokenVault.markReauthRequired(key, "missing_refresh_token", current.version());
+				markMissingRefreshTokenForBackground(key, current.version());
 				leaseHeld = false;
-				if (marked) {
-					auditLogger.logOAuthReauthRequired(key.ownerId(), key.serviceId(), "missing_refresh_token");
-				}
 				return new BackgroundRefreshResult(BackgroundRefreshOutcome.REAUTH_REQUIRED, "missing_refresh_token");
 			}
 
 			LeasedRefreshOutcome outcome = executeLeasedRefresh(key, current,
 					statusRow.consecutiveRefreshFailures() + 1, false);
 			leaseHeld = false;
-			return switch (outcome.status()) {
-				case SUCCESS -> new BackgroundRefreshResult(BackgroundRefreshOutcome.SUCCESS, null);
-				case REAUTH_REQUIRED ->
-					new BackgroundRefreshResult(BackgroundRefreshOutcome.REAUTH_REQUIRED, outcome.errorCode());
-				case RATE_LIMITED ->
-					new BackgroundRefreshResult(BackgroundRefreshOutcome.RATE_LIMITED, outcome.errorCode());
-				case CLIENT_CONFIG_ERROR ->
-					new BackgroundRefreshResult(BackgroundRefreshOutcome.CLIENT_CONFIG_ERROR, outcome.errorCode());
-				case TRANSIENT_ERROR ->
-					new BackgroundRefreshResult(BackgroundRefreshOutcome.TRANSIENT_ERROR, outcome.errorCode());
-				case LEASE_LOST -> new BackgroundRefreshResult(BackgroundRefreshOutcome.LEASE_LOST, "lease_lost");
-			};
+			return toBackgroundResult(outcome);
 		}
 		finally {
 			if (leaseHeld) {
@@ -278,96 +223,124 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 		}
 	}
 
+	private void markMissingRefreshTokenForBackground(OwnerServiceKey key, long version) {
+		if (tokenVault.markReauthRequired(key, "missing_refresh_token", version)) {
+			auditLogger.logOAuthReauthRequired(key.ownerId(), key.serviceId(), "missing_refresh_token");
+		}
+	}
+
+	private static BackgroundRefreshResult toBackgroundResult(LeasedRefreshOutcome outcome) {
+		return switch (outcome.status()) {
+			case SUCCESS -> new BackgroundRefreshResult(BackgroundRefreshOutcome.SUCCESS, null);
+			case REAUTH_REQUIRED ->
+				new BackgroundRefreshResult(BackgroundRefreshOutcome.REAUTH_REQUIRED, outcome.errorCode());
+			case RATE_LIMITED ->
+				new BackgroundRefreshResult(BackgroundRefreshOutcome.RATE_LIMITED, outcome.errorCode());
+			case CLIENT_CONFIG_ERROR ->
+				new BackgroundRefreshResult(BackgroundRefreshOutcome.CLIENT_CONFIG_ERROR, outcome.errorCode());
+			case TRANSIENT_ERROR ->
+				new BackgroundRefreshResult(BackgroundRefreshOutcome.TRANSIENT_ERROR, outcome.errorCode());
+			case LEASE_LOST -> new BackgroundRefreshResult(BackgroundRefreshOutcome.LEASE_LOST, "lease_lost");
+		};
+	}
+
 	private CredentialProvider.ResolvedCredential refreshSingleFlight(OwnerServiceKey key, boolean forceRefresh,
 			long expectedVersion, int refreshSkewSeconds) {
-		if (shuttingDown.get()) {
-			throw ApiLinkException.upstreamError("Gateway is shutting down; OAuth token refresh rejected", true);
+		ensureNotShuttingDown();
+		return withStripeLockAndPhaser(key, null,
+				() -> refreshSingleFlightUnderLock(key, forceRefresh, expectedVersion, refreshSkewSeconds));
+	}
+
+	private CredentialProvider.ResolvedCredential refreshSingleFlightUnderLock(OwnerServiceKey key,
+			boolean forceRefresh, long expectedVersion, int refreshSkewSeconds) {
+		ensureNotShuttingDown();
+		OAuthTokenRecord current = requireActiveTokenOrFail(tokenVault.findToken(key), key);
+		if (isAlreadyRefreshedOrFresh(current, forceRefresh, expectedVersion, refreshSkewSeconds)) {
+			return decryptAccessCredential(current);
+		}
+		if (forceRefresh && forceRefreshCooldown.isInCooldown(key, expectedVersion, clock.instant())) {
+			throw cooldownException(key.serviceId());
+		}
+		if (!current.hasRefreshToken()) {
+			return handlePermanentReauthFailure(key, current.version(), "missing_refresh_token", refreshSkewSeconds,
+					"OAuth service '" + key.serviceId() + "' has no refresh token and requires re-authorization");
 		}
 
-		return withStripeLockAndPhaser(key, null, () -> {
-			if (shuttingDown.get()) {
-				throw ApiLinkException.upstreamError("Gateway is shutting down; OAuth token refresh rejected", true);
-			}
+		ClaimOrFreshResult claimed = claimLeaseOrAwaitPeer(key, current, forceRefresh, expectedVersion,
+				refreshSkewSeconds);
+		if (claimed.resolvedCredential() != null) {
+			return claimed.resolvedCredential();
+		}
+		return runClaimedRequestRefresh(key, claimed.claimedRecord(), forceRefresh, refreshSkewSeconds);
+	}
 
-			// Tx 1 (<10ms): re-read under lock and immediately release DB connection
-			// before HTTP
-			OAuthTokenRecord current = requireActiveTokenOrFail(tokenVault.findToken(key), key);
-			if (!forceRefresh && isFreshBeyondSkew(current, refreshSkewSeconds)) {
-				return decryptAccessCredential(current);
+	private boolean isAlreadyRefreshedOrFresh(OAuthTokenRecord current, boolean forceRefresh, long expectedVersion,
+			int refreshSkewSeconds) {
+		if (!forceRefresh) {
+			return isFreshBeyondSkew(current, refreshSkewSeconds);
+		}
+		return current.version() != expectedVersion;
+	}
+
+	private ClaimOrFreshResult claimLeaseOrAwaitPeer(OwnerServiceKey key, OAuthTokenRecord current,
+			boolean forceRefresh, long expectedVersion, int refreshSkewSeconds) {
+		if (tokenVault.tryClaimRefreshLease(key, current.version(), instanceId, leaseSeconds, false)) {
+			return new ClaimOrFreshResult(null, current);
+		}
+		return awaitPeerLeaseOrClaim(key, current, forceRefresh, expectedVersion, refreshSkewSeconds);
+	}
+
+	private CredentialProvider.ResolvedCredential runClaimedRequestRefresh(OwnerServiceKey key,
+			OAuthTokenRecord current, boolean forceRefresh, int refreshSkewSeconds) {
+		boolean leaseHeld = true;
+		try {
+			LeasedRefreshOutcome outcome = executeLeasedRefresh(key, current, 1, true);
+			leaseHeld = false;
+			return translateRequestRefreshOutcome(key, current, outcome, forceRefresh, refreshSkewSeconds);
+		}
+		finally {
+			if (leaseHeld) {
+				safeReleaseLease(key, null, 0L);
 			}
-			if (forceRefresh && current.version() != expectedVersion) {
-				return decryptAccessCredential(current);
-			}
-			if (forceRefresh) {
-				ForceRefreshEpoch lastEpoch = forceRefreshEpochs.getIfPresent(key);
-				if (lastEpoch != null && lastEpoch.version() == expectedVersion
-						&& Duration.between(lastEpoch.timestamp(), clock.instant())
-							.compareTo(FORCE_REFRESH_COOLDOWN) < 0) {
-					throw ApiLinkException.upstreamError(
-							"OAuth token force-refresh is in cooldown for service '" + key.serviceId() + "'", false);
+		}
+	}
+
+	private CredentialProvider.ResolvedCredential translateRequestRefreshOutcome(OwnerServiceKey key,
+			OAuthTokenRecord current, LeasedRefreshOutcome outcome, boolean forceRefresh, int refreshSkewSeconds) {
+		return switch (outcome.status()) {
+			case SUCCESS -> {
+				if (forceRefresh) {
+					forceRefreshCooldown.record(key, outcome.updated().version(), clock.instant());
 				}
+				yield new CredentialProvider.ResolvedCredential(HttpHeaders.AUTHORIZATION,
+						outcome.updated().tokenType() + " " + outcome.refreshedAccessToken(),
+						OptionalLong.of(outcome.updated().version()));
 			}
+			case REAUTH_REQUIRED ->
+				handlePermanentReauthFailure(key, current.version(), outcome.errorCode(), refreshSkewSeconds,
+						"OAuth refresh rejected by provider (" + outcome.errorCode() + "); re-authorization required");
+			case RATE_LIMITED -> throw ApiLinkException.rateLimited("Upstream OAuth token endpoint rate-limited",
+					outcome.retryAfterSeconds());
+			case CLIENT_CONFIG_ERROR -> throw ApiLinkException
+				.upstreamError("OAuth client configuration rejected by provider (" + outcome.errorCode() + ")", false);
+			case TRANSIENT_ERROR -> throw ApiLinkException
+				.upstreamError("Upstream OAuth token refresh failed (" + outcome.errorCode() + ")", true);
+			case LEASE_LOST -> recoverOrFailOnLeaseLost(key, refreshSkewSeconds);
+		};
+	}
 
-			if (!current.hasRefreshToken()) {
-				return handlePermanentReauthFailure(key, current.version(), "missing_refresh_token", refreshSkewSeconds,
-						"OAuth service '" + key.serviceId() + "' has no refresh token and requires re-authorization");
-			}
-
-			// Claim PostgreSQL row lease (request path ignores backoff: honorBackoff =
-			// false)
-			boolean claimed = tokenVault.tryClaimRefreshLease(key, current.version(), instanceId, leaseSeconds, false);
-			if (!claimed) {
-				ClaimOrFreshResult awaited = awaitPeerLeaseOrClaim(key, current, forceRefresh, expectedVersion,
-						refreshSkewSeconds);
-				if (awaited.resolvedCredential() != null) {
-					return awaited.resolvedCredential();
-				}
-				current = awaited.claimedRecord();
-			}
-
-			boolean leaseHeld = true;
-			try {
-				LeasedRefreshOutcome outcome = executeLeasedRefresh(key, current, 1, true);
-				leaseHeld = false;
-				return switch (outcome.status()) {
-					case SUCCESS -> {
-						if (forceRefresh) {
-							forceRefreshEpochs.put(key,
-									new ForceRefreshEpoch(outcome.updated().version(), clock.instant()));
-						}
-						yield new CredentialProvider.ResolvedCredential(HttpHeaders.AUTHORIZATION,
-								outcome.updated().tokenType() + " " + outcome.refreshedAccessToken(),
-								OptionalLong.of(outcome.updated().version()));
-					}
-					case REAUTH_REQUIRED -> handlePermanentReauthFailure(key, current.version(), outcome.errorCode(),
-							refreshSkewSeconds, "OAuth refresh rejected by provider (" + outcome.errorCode()
-									+ "); re-authorization required");
-					case RATE_LIMITED -> throw ApiLinkException
-						.rateLimited("Upstream OAuth token endpoint rate-limited", outcome.retryAfterSeconds());
-					case CLIENT_CONFIG_ERROR -> throw ApiLinkException.upstreamError(
-							"OAuth client configuration rejected by provider (" + outcome.errorCode() + ")", false);
-					case TRANSIENT_ERROR -> throw ApiLinkException
-						.upstreamError("Upstream OAuth token refresh failed (" + outcome.errorCode() + ")", true);
-					case LEASE_LOST -> {
-						OAuthTokenRecord latest = requireActiveTokenOrFail(tokenVault.findToken(key), key);
-						if (isFreshBeyondSkew(latest, refreshSkewSeconds)) {
-							yield decryptAccessCredential(latest);
-						}
-						auditLogger.logOAuthRefreshFailed(key.ownerId(), key.serviceId(), "cas_version_conflict", true);
-						throw ApiLinkException.upstreamError("Concurrent OAuth token update conflict", true);
-					}
-				};
-			}
-			finally {
-				if (leaseHeld) {
-					safeReleaseLease(key, null, 0L);
-				}
-			}
-		});
+	private CredentialProvider.ResolvedCredential recoverOrFailOnLeaseLost(OwnerServiceKey key,
+			int refreshSkewSeconds) {
+		OAuthTokenRecord latest = requireActiveTokenOrFail(tokenVault.findToken(key), key);
+		if (isFreshBeyondSkew(latest, refreshSkewSeconds)) {
+			return decryptAccessCredential(latest);
+		}
+		auditLogger.logOAuthRefreshFailed(key.ownerId(), key.serviceId(), "cas_version_conflict", true);
+		throw ApiLinkException.upstreamError("Concurrent OAuth token update conflict", true);
 	}
 
 	private <T> T withStripeLockAndPhaser(OwnerServiceKey key, T busyOrInterruptedFallback, Supplier<T> action) {
-		ReentrantLock lock = lockFor(key);
+		ReentrantLock lock = lockStripes.lockFor(key);
 		boolean locked;
 		try {
 			locked = lock.tryLock(LOCK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -407,30 +380,38 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 			refreshed = tokenClient.refreshAccessToken(key.serviceId(), refreshToken);
 		}
 		catch (OAuth2TokenClient.TokenExchangeException ex) {
-			if (ex.isPermanentReauthRequired()) {
-				if (!propagateTx2Failure) {
-					boolean marked = tokenVault.markReauthRequired(key, ex.errorCode(), current.version());
-					if (marked) {
-						auditLogger.logOAuthReauthRequired(key.ownerId(), key.serviceId(), ex.errorCode());
-					}
-				}
-				return new LeasedRefreshOutcome(LeasedRefreshStatus.REAUTH_REQUIRED, ex.errorCode(), 0L, null, null);
-			}
-			if (ex.isRateLimited()) {
-				safeReleaseLease(key, ex.errorCode(), ex.retryAfterSeconds());
-				auditLogger.logOAuthRefreshFailed(key.ownerId(), key.serviceId(), ex.errorCode(), false);
-				return new LeasedRefreshOutcome(LeasedRefreshStatus.RATE_LIMITED, ex.errorCode(),
-						ex.retryAfterSeconds(), null, null);
-			}
-			long backoff = computeBackoffSeconds(failureCountForBackoff);
-			safeReleaseLease(key, ex.errorCode(), backoff);
-			auditLogger.logOAuthRefreshFailed(key.ownerId(), key.serviceId(), ex.errorCode(), false);
-			LeasedRefreshStatus status = ex.isPermanentClientConfigError() ? LeasedRefreshStatus.CLIENT_CONFIG_ERROR
-					: LeasedRefreshStatus.TRANSIENT_ERROR;
-			return new LeasedRefreshOutcome(status, ex.errorCode(), 0L, null, null);
+			return handleRefreshExchangeException(key, current, ex, failureCountForBackoff, propagateTx2Failure);
 		}
 
 		OAuthTokenRecord updated = buildUpdatedRecord(key, current, refreshToken, refreshed);
+		return persistRefreshedRecord(key, current, updated, refreshed.accessToken(), failureCountForBackoff,
+				propagateTx2Failure);
+	}
+
+	private LeasedRefreshOutcome handleRefreshExchangeException(OwnerServiceKey key, OAuthTokenRecord current,
+			OAuth2TokenClient.TokenExchangeException ex, int failureCountForBackoff, boolean propagateTx2Failure) {
+		if (ex.isPermanentReauthRequired()) {
+			if (!propagateTx2Failure && tokenVault.markReauthRequired(key, ex.errorCode(), current.version())) {
+				auditLogger.logOAuthReauthRequired(key.ownerId(), key.serviceId(), ex.errorCode());
+			}
+			return new LeasedRefreshOutcome(LeasedRefreshStatus.REAUTH_REQUIRED, ex.errorCode(), 0L, null, null);
+		}
+		if (ex.isRateLimited()) {
+			safeReleaseLease(key, ex.errorCode(), ex.retryAfterSeconds());
+			auditLogger.logOAuthRefreshFailed(key.ownerId(), key.serviceId(), ex.errorCode(), false);
+			return new LeasedRefreshOutcome(LeasedRefreshStatus.RATE_LIMITED, ex.errorCode(), ex.retryAfterSeconds(),
+					null, null);
+		}
+		long backoff = computeBackoffSeconds(failureCountForBackoff);
+		safeReleaseLease(key, ex.errorCode(), backoff);
+		auditLogger.logOAuthRefreshFailed(key.ownerId(), key.serviceId(), ex.errorCode(), false);
+		LeasedRefreshStatus status = ex.isPermanentClientConfigError() ? LeasedRefreshStatus.CLIENT_CONFIG_ERROR
+				: LeasedRefreshStatus.TRANSIENT_ERROR;
+		return new LeasedRefreshOutcome(status, ex.errorCode(), 0L, null, null);
+	}
+
+	private LeasedRefreshOutcome persistRefreshedRecord(OwnerServiceKey key, OAuthTokenRecord current,
+			OAuthTokenRecord updated, String accessToken, int failureCountForBackoff, boolean propagateTx2Failure) {
 		boolean persisted;
 		try {
 			persisted = persistWithRetries(updated, current.version(), instanceId);
@@ -450,7 +431,7 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 			}
 			return new LeasedRefreshOutcome(LeasedRefreshStatus.LEASE_LOST, "lease_lost", 0L, null, null);
 		}
-		return new LeasedRefreshOutcome(LeasedRefreshStatus.SUCCESS, null, 0L, updated, refreshed.accessToken());
+		return new LeasedRefreshOutcome(LeasedRefreshStatus.SUCCESS, null, 0L, updated, accessToken);
 	}
 
 	private ClaimOrFreshResult awaitPeerLeaseOrClaim(OwnerServiceKey key, OAuthTokenRecord initial,
@@ -458,22 +439,10 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 		long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PEER_LEASE_WAIT_MS);
 		OAuthTokenRecord current = initial;
 		while (System.nanoTime() < deadlineNanos) {
-			if (shuttingDown.get()) {
-				throw ApiLinkException.upstreamError("Gateway is shutting down; OAuth token refresh rejected", true);
-			}
-			try {
-				Thread.sleep(PEER_LEASE_POLL_MS);
-			}
-			catch (InterruptedException ex) {
-				Thread.currentThread().interrupt();
-				throw ApiLinkException.rateLimited("Interrupted while awaiting peer OAuth token refresh", 5L);
-			}
-
+			ensureNotShuttingDown();
+			sleepPeerPoll();
 			OAuthTokenRecord latest = requireActiveTokenOrFail(tokenVault.findToken(key), key);
-			if (!forceRefresh && isFreshBeyondSkew(latest, refreshSkewSeconds)) {
-				return new ClaimOrFreshResult(decryptAccessCredential(latest), null);
-			}
-			if (forceRefresh && latest.version() != expectedVersion) {
+			if (isAlreadyRefreshedOrFresh(latest, forceRefresh, expectedVersion, refreshSkewSeconds)) {
 				return new ClaimOrFreshResult(decryptAccessCredential(latest), null);
 			}
 			if (!latest.hasRefreshToken()) {
@@ -488,39 +457,31 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 		throw ApiLinkException.rateLimited("OAuth token refresh busy; retry shortly", 5L);
 	}
 
+	private static void sleepPeerPoll() {
+		try {
+			Thread.sleep(PEER_LEASE_POLL_MS);
+		}
+		catch (InterruptedException ex) {
+			Thread.currentThread().interrupt();
+			throw ApiLinkException.rateLimited("Interrupted while awaiting peer OAuth token refresh", 5L);
+		}
+	}
+
 	private OAuthTokenRecord buildUpdatedRecord(OwnerServiceKey key, OAuthTokenRecord current,
 			String previousRefreshToken, OAuth2TokenClient.TokenResponse refreshed) {
-		// Re-encrypt under active key_id (preserving existing refresh_token if provider
-		// omitted it)
 		String activeKeyId = properties.oauth().activeKeyId();
-		byte[] accessBytes = refreshed.accessToken().getBytes(StandardCharsets.UTF_8);
-		TokenCipher.EncryptedPayload encryptedAccess;
-		try {
-			encryptedAccess = tokenCipher.encrypt(activeKeyId, accessBytes,
-					TokenCipher.accessTokenAad(key.ownerId(), key.serviceId()));
-		}
-		finally {
-			Arrays.fill(accessBytes, (byte) 0);
-		}
 		String effectiveRefreshToken = (refreshed.refreshToken() != null && !refreshed.refreshToken().isBlank())
 				? refreshed.refreshToken() : previousRefreshToken;
-		byte[] refreshBytes = effectiveRefreshToken.getBytes(StandardCharsets.UTF_8);
-		TokenCipher.EncryptedPayload encryptedRefresh;
-		try {
-			encryptedRefresh = tokenCipher.encrypt(activeKeyId, refreshBytes,
-					TokenCipher.refreshTokenAad(key.ownerId(), key.serviceId()));
-		}
-		finally {
-			Arrays.fill(refreshBytes, (byte) 0);
-		}
+		OAuth2TokenCrypto.EncryptedTokenPair encrypted = OAuth2TokenCrypto.encryptTokenPair(tokenCipher, activeKeyId,
+				key.ownerId(), key.serviceId(), refreshed.accessToken(), effectiveRefreshToken);
 
 		Instant effectiveRefreshExpiresAt = refreshed.refreshTokenExpiresAt() != null
 				? refreshed.refreshTokenExpiresAt() : current.refreshTokenExpiresAt();
 		String effectiveScopes = refreshed.scopes() != null ? refreshed.scopes() : current.scopes();
 
 		return new OAuthTokenRecord(key.ownerId(), key.serviceId(), OAuthTokenRecord.Status.ACTIVE, activeKeyId,
-				encryptedAccess.iv(), encryptedAccess.ciphertext(), encryptedRefresh.iv(),
-				encryptedRefresh.ciphertext(), refreshed.tokenType(), effectiveScopes, refreshed.accessTokenExpiresAt(),
+				encrypted.access().iv(), encrypted.access().ciphertext(), encrypted.refreshIv(),
+				encrypted.refreshCiphertext(), refreshed.tokenType(), effectiveScopes, refreshed.accessTokenExpiresAt(),
 				effectiveRefreshExpiresAt, null, current.version() + 1L, clock.instant());
 	}
 
@@ -532,14 +493,8 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 			}
 			catch (RuntimeException ex) {
 				lastError = ex;
-				if (attempt < TX2_RETRY_BACKOFF_MS.length) {
-					try {
-						Thread.sleep(TX2_RETRY_BACKOFF_MS[attempt]);
-					}
-					catch (InterruptedException ie) {
-						Thread.currentThread().interrupt();
-						break;
-					}
+				if (attempt < TX2_RETRY_BACKOFF_MS.length && !sleepBackoff(TX2_RETRY_BACKOFF_MS[attempt])) {
+					break;
 				}
 			}
 		}
@@ -547,12 +502,22 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 		throw ApiLinkException.upstreamError("Failed to persist refreshed OAuth token after retries", true, lastError);
 	}
 
+	private static boolean sleepBackoff(long delayMs) {
+		try {
+			Thread.sleep(delayMs);
+			return true;
+		}
+		catch (InterruptedException ie) {
+			Thread.currentThread().interrupt();
+			return false;
+		}
+	}
+
 	private void safeReleaseLease(OwnerServiceKey key, String errorCode, long backoffSeconds) {
 		try {
 			tokenVault.releaseRefreshLease(key, instanceId, errorCode, backoffSeconds);
 		}
 		catch (RuntimeException ignored) {
-			// Lease will expire automatically at refresh_lease_until.
 		}
 	}
 
@@ -594,17 +559,17 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 		return record.accessTokenExpiresAt().isAfter(threshold);
 	}
 
-	/**
-	 * Determines whether an {@code ACTIVE} vaulted token is due for a background
-	 * keep-alive refresh:
-	 * <ul>
-	 * <li>When {@code refreshTokenExpiresAt} is {@code null}: waits
-	 * {@code keepAliveIntervalHours}.</li>
-	 * <li>When {@code refreshTokenExpiresAt} is known: waits
-	 * {@code min(keepAliveInterval, halfLife)} with a 15-minute floor to prevent refresh
-	 * storms on very short reported lifetimes.</li>
-	 * </ul>
-	 */
+	private void ensureNotShuttingDown() {
+		if (shuttingDown.get()) {
+			throw ApiLinkException.upstreamError("Gateway is shutting down; OAuth token refresh rejected", true);
+		}
+	}
+
+	private static ApiLinkException cooldownException(String serviceId) {
+		return ApiLinkException
+			.upstreamError("OAuth token force-refresh is in cooldown for service '" + serviceId + "'", false);
+	}
+
 	public static boolean isDueForBackgroundRefresh(Instant lastRefreshedAt, Instant refreshTokenExpiresAt,
 			int keepAliveIntervalHours, Instant now) {
 		Objects.requireNonNull(now, "now must not be null");
@@ -633,38 +598,21 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 	}
 
 	private CredentialProvider.ResolvedCredential decryptAccessCredential(OAuthTokenRecord record) {
-		byte[] plaintext = tokenCipher.decrypt(record.keyId(), record.accessTokenIv(), record.accessTokenCt(),
-				TokenCipher.accessTokenAad(record.ownerId(), record.serviceId()));
-		try {
-			String accessToken = new String(plaintext, StandardCharsets.UTF_8);
-			return new CredentialProvider.ResolvedCredential(HttpHeaders.AUTHORIZATION,
-					record.tokenType() + " " + accessToken, OptionalLong.of(record.version()));
-		}
-		finally {
-			Arrays.fill(plaintext, (byte) 0);
-		}
+		String accessToken = OAuth2TokenCrypto.decryptUtf8(tokenCipher, record.keyId(), record.accessTokenIv(),
+				record.accessTokenCt(), TokenCipher.accessTokenAad(record.ownerId(), record.serviceId()));
+		return new CredentialProvider.ResolvedCredential(HttpHeaders.AUTHORIZATION,
+				record.tokenType() + " " + accessToken, OptionalLong.of(record.version()));
 	}
 
 	private String decryptRefreshToken(OAuthTokenRecord record) {
-		byte[] plaintext = tokenCipher.decrypt(record.keyId(), record.refreshTokenIv(), record.refreshTokenCt(),
-				TokenCipher.refreshTokenAad(record.ownerId(), record.serviceId()));
-		try {
-			return new String(plaintext, StandardCharsets.UTF_8);
-		}
-		finally {
-			Arrays.fill(plaintext, (byte) 0);
-		}
+		return OAuth2TokenCrypto.decryptUtf8(tokenCipher, record.keyId(), record.refreshTokenIv(),
+				record.refreshTokenCt(), TokenCipher.refreshTokenAad(record.ownerId(), record.serviceId()));
 	}
 
-	/**
-	 * Executes {@code action} while holding the per-key refresh stripe lock with a
-	 * bounded {@value #LOCK_TIMEOUT_SECONDS}s timeout, returning {@link Optional#empty()}
-	 * if the lock could not be acquired in time or the thread was interrupted.
-	 */
 	public <T> Optional<T> tryExecuteWithKeyLock(OwnerServiceKey key, Supplier<T> action) {
 		Objects.requireNonNull(key, "key must not be null");
 		Objects.requireNonNull(action, "action must not be null");
-		ReentrantLock lock = lockFor(key);
+		ReentrantLock lock = lockStripes.lockFor(key);
 		boolean locked;
 		try {
 			locked = lock.tryLock(LOCK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -685,23 +633,16 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 	}
 
 	ReentrantLock lockFor(OwnerServiceKey key) {
-		int h = key.hashCode();
-		int spread = h ^ (h >>> 16);
-		return lockStripes[spread & (LOCK_STRIPE_COUNT - 1)];
+		return lockStripes.lockFor(key);
 	}
 
-	/**
-	 * Clears any cached {@code 401} force-refresh cooldown epoch for {@code key} (for
-	 * example, after linking a fresh token or unlinking the service).
-	 */
 	public void clearForceRefreshEpoch(OwnerServiceKey key) {
 		Objects.requireNonNull(key, "key must not be null");
-		forceRefreshEpochs.invalidate(key);
+		forceRefreshCooldown.invalidate(key);
 	}
 
 	long forceRefreshEpochCacheSize() {
-		forceRefreshEpochs.cleanUp();
-		return forceRefreshEpochs.estimatedSize();
+		return forceRefreshCooldown.estimatedSize();
 	}
 
 	private int refreshSkewSeconds(String serviceId) {
@@ -772,9 +713,6 @@ public class OAuth2TokenCoordinator implements SmartLifecycle {
 
 	private record ClaimOrFreshResult(CredentialProvider.ResolvedCredential resolvedCredential,
 			OAuthTokenRecord claimedRecord) {
-	}
-
-	private record ForceRefreshEpoch(long version, Instant timestamp) {
 	}
 
 }

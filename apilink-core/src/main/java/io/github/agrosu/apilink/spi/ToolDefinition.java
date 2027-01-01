@@ -5,9 +5,6 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 
-/**
- * Immutable metadata describing a compiled MCP tool exposed by a connector.
- */
 public record ToolDefinition(String toolName, String serviceId, String description, ActionType actionType,
 		Map<String, Object> inputJsonSchema) {
 

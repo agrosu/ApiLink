@@ -42,9 +42,12 @@ build/
 ### VS Code ###
 .vscode/
 
-### Local Agent & Workflow Skills (kept local, excluded from public repo) ###
-skills/egm/
-skills/system/
+### Agent files, docs, and skills ###
+/.agents/
+/docs/
+/skills/
+/AGENTS.md
+/Agents.md
 
 ### OS ###
 .DS_Store

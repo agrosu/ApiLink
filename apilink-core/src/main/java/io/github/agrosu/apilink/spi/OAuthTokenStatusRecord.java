@@ -3,11 +3,6 @@ package io.github.agrosu.apilink.spi;
 import java.time.Instant;
 import java.util.Objects;
 
-/**
- * Immutable ciphertext-free metadata projection of a row in {@code oauth_tokens} used by
- * {@code GET /admin/oauth/status} and the background refresher. Never carries
- * access/refresh token ciphertexts or IVs.
- */
 public record OAuthTokenStatusRecord(String ownerId, String serviceId, OAuthTokenRecord.Status status, String keyId,
 		boolean hasRefreshToken, String tokenType, String scopes, Instant accessTokenExpiresAt,
 		Instant refreshTokenExpiresAt, String lastErrorCode, long version, Instant updatedAt, Instant lastRefreshedAt,

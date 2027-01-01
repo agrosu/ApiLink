@@ -12,7 +12,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
 import io.github.agrosu.apilink.server.ApiLinkApplication;
 import io.github.agrosu.apilink.gateway.AuditLogger;
-import io.github.agrosu.apilink.server.oauth.JdbcTokenVault;
+import io.github.agrosu.apilink.server.oauth.JpaTokenVault;
 import io.github.agrosu.apilink.spi.OwnerServiceKey;
 import io.github.agrosu.apilink.spi.TokenCipher;
 import io.github.agrosu.apilink.server.support.MockUpstreamServer;
@@ -125,7 +125,7 @@ class McpEndToEndIT {
 	JdbcClient jdbcClient;
 
 	@Autowired
-	JdbcTokenVault tokenVault;
+	JpaTokenVault tokenVault;
 
 	@Autowired
 	TokenCipher tokenCipher;
@@ -193,8 +193,6 @@ class McpEndToEndIT {
 
 	@Test
 	void enforcesAuthOriginAnd64KiBBodyGuardrailsOnMcpEndpoint() {
-		// 0. Verify McpRequestGuardFilter precedes McpAuditFilter in the /mcp security
-		// chain
 		java.util.List<jakarta.servlet.Filter> filters = mcpSecurityFilterChain.getFilters();
 		int guardIdx = -1;
 		int auditIdx = -1;
@@ -213,19 +211,16 @@ class McpEndToEndIT {
 		double originBefore = authRejectedCount("DISALLOWED_MCP_ORIGIN", "403");
 		double payloadBefore = authRejectedCount("MCP_PAYLOAD_TOO_LARGE", "413");
 
-		// 1. Admin bearer token rejected on /mcp with 401
 		ResponseEntity<String> adminOnMcp = postMcpRaw(ADMIN_TOKEN, null,
 				"{\"jsonrpc\":\"2.0\",\"id\":\"a1\",\"method\":\"tools/list\",\"params\":{}}");
 		assertThat(adminOnMcp.getStatusCode().value()).isEqualTo(401);
 		assertThat(authRejectedCount("INVALID_MCP_TOKEN", "401")).isEqualTo(invalidBefore + 1.0);
 
-		// 2. Disallowed Origin rejected with 403
 		ResponseEntity<String> disallowedOrigin = postMcpRaw(MCP_TOKEN, "https://evil.example.com",
 				"{\"jsonrpc\":\"2.0\",\"id\":\"o1\",\"method\":\"tools/list\",\"params\":{}}");
 		assertThat(disallowedOrigin.getStatusCode().value()).isEqualTo(403);
 		assertThat(authRejectedCount("DISALLOWED_MCP_ORIGIN", "403")).isEqualTo(originBefore + 1.0);
 
-		// 3. Allowed Origin permitted with 200 and Access-Control-Allow-Origin
 		ResponseEntity<String> allowedOrigin = postMcpRaw(MCP_TOKEN, "https://allowed.client.test",
 				"{\"jsonrpc\":\"2.0\",\"id\":\"o2\",\"method\":\"tools/list\",\"params\":{}}");
 		assertThat(allowedOrigin.getStatusCode().value()).isEqualTo(200);
@@ -234,16 +229,12 @@ class McpEndToEndIT {
 		assertThat(allowedOrigin.getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_EXPOSE_HEADERS))
 			.isEqualTo("X-Correlation-Id");
 
-		// 3b. Allowlisted Origin on invalid token (401) still carries
-		// Access-Control-Allow-Origin so browser can read error
 		ResponseEntity<String> allowedOrigin401 = postMcpRaw("wrong-token", "https://allowed.client.test",
 				"{\"jsonrpc\":\"2.0\",\"id\":\"o3\",\"method\":\"tools/list\",\"params\":{}}");
 		assertThat(allowedOrigin401.getStatusCode().value()).isEqualTo(401);
 		assertThat(allowedOrigin401.getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN))
 			.isEqualTo("https://allowed.client.test");
 
-		// 3c. Unauthenticated OPTIONS /mcp preflight for allowlisted Origin returns 204
-		// with exact CORS headers
 		ResponseEntity<String> preflightOk = mcpClient.options()
 			.uri("/mcp")
 			.header(HttpHeaders.ORIGIN, "https://allowed.client.test")
@@ -259,8 +250,6 @@ class McpEndToEndIT {
 			.isEqualTo("POST, OPTIONS");
 		assertThat(preflightOk.getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS)).isNull();
 
-		// 3d. Disallowed preflight method and header return 403 + increment bounded auth
-		// rejection metrics
 		double badMethodBefore = authRejectedCount("DISALLOWED_CORS_METHOD", "403");
 		ResponseEntity<String> preflightBadMethod = mcpClient.options()
 			.uri("/mcp")
@@ -284,8 +273,6 @@ class McpEndToEndIT {
 		assertThat(preflightBadHeader.getStatusCode().value()).isEqualTo(403);
 		assertThat(authRejectedCount("DISALLOWED_CORS_HEADER", "403")).isEqualTo(badHeaderBefore + 1.0);
 
-		// 3e. /admin/services never emits CORS headers even with an allowlisted MCP
-		// Origin
 		ResponseEntity<String> adminWithOrigin = mcpClient.get()
 			.uri("/admin/services")
 			.header(HttpHeaders.ORIGIN, "https://allowed.client.test")
@@ -296,7 +283,6 @@ class McpEndToEndIT {
 		assertThat(adminWithOrigin.getStatusCode().value()).isEqualTo(200);
 		assertThat(adminWithOrigin.getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN)).isNull();
 
-		// 4. Oversized > 64 KiB request rejected with 413
 		String oversizedBody = "{\"jsonrpc\":\"2.0\",\"id\":\"big\",\"method\":\"tools/list\",\"params\":{\"pad\":\""
 				+ "x".repeat(70_000) + "\"}}";
 		ResponseEntity<String> tooLarge = postMcpRaw(MCP_TOKEN, null, oversizedBody);
@@ -314,17 +300,14 @@ class McpEndToEndIT {
 
 	@Test
 	void executesOAuthReadAndStaticHeaderToolsWithPiiRedactionAndReauthRequiredBeforeLink() {
-		// Before OAuth linking -> REAUTH_REQUIRED
 		JsonNode unlinked = callTool("shop__listOrders", Map.of());
 		assertToolError(unlinked, "REAUTH_REQUIRED", false);
 
-		// Static-header service works immediately with zero DB tokens and redacts PII
 		JsonNode staticResult = callTool("inventory__listOrders", Map.of());
 		assertThat(staticResult.path("isError").booleanValue()).isFalse();
 		String staticText = extractToolText(staticResult);
 		assertThat(staticText).contains("ord-1").contains("[REDACTED]").doesNotContain("alice@example.com");
 
-		// Seed active OAuth token for shop and invoke READ tool
 		seedActiveShopToken("shop-access-valid");
 		JsonNode oauthResult = callTool("shop__listOrders", Map.of());
 		assertThat(oauthResult.path("isError").booleanValue()).isFalse();
@@ -349,14 +332,12 @@ class McpEndToEndIT {
 			Map<String, Object> writeArgs = Map.of("path", Map.of("orderId", "ord-1001"), "body",
 					Map.of("note", "Customer confirmed delivery", "internal", true));
 
-			// Calls 1 & 2 succeed within per-instance-write-per-minute=2
 			JsonNode first = callTool("shop__createOrderNote", writeArgs);
 			assertThat(first.path("isError").booleanValue()).isFalse();
 
 			JsonNode second = callTool("shop__createOrderNote", writeArgs);
 			assertThat(second.path("isError").booleanValue()).isFalse();
 
-			// Call 3 hits Bucket4j write budget -> RATE_LIMITED with retryAfterSeconds
 			JsonNode third = callTool("shop__createOrderNote", writeArgs);
 			JsonNode thirdError = assertToolError(third, "RATE_LIMITED", true);
 			assertThat(thirdError.path("retryAfterSeconds").longValue()).isGreaterThanOrEqualTo(1L);
@@ -374,7 +355,6 @@ class McpEndToEndIT {
 	void logsToolDeniedForUnknownToolAndMapsAllStandardErrorCodes() {
 		seedActiveShopToken("shop-error-token");
 
-		// 1. Unknown/disabled tool triggers McpAuditFilter TOOL_DENIED
 		Logger auditLog = (Logger) LoggerFactory.getLogger(AuditLogger.class);
 		CapturingAppender appender = new CapturingAppender();
 		appender.start();
@@ -390,25 +370,21 @@ class McpEndToEndIT {
 			auditLog.detachAppender(appender);
 		}
 
-		// 2. INVALID_ARGUMENTS (schema validation failure & path traversal)
 		JsonNode missingPath = callTool("shop__getOrder", Map.of());
 		assertToolError(missingPath, "INVALID_ARGUMENTS", false);
 
 		JsonNode traversal = callTool("shop__getOrder", Map.of("path", Map.of("orderId", "../secret")));
 		assertToolError(traversal, "INVALID_ARGUMENTS", false);
 
-		// 3. RESPONSE_TOO_LARGE (non-truncatable single object > 16384 bytes)
 		mockUpstream.setOpenApiBodyOverride("{\"id\":\"ord-big\",\"blob\":\"" + "Z".repeat(20_000) + "\"}");
 		JsonNode tooLarge = callTool("shop__getOrder", Map.of("path", Map.of("orderId", "ord-big")));
 		assertToolError(tooLarge, "RESPONSE_TOO_LARGE", false);
 
-		// 4. REDACTION_FAILED (JSON nested deeper than 64 levels)
 		String deepJson = "{\"a\":".repeat(70) + "1" + "}".repeat(70);
 		mockUpstream.setOpenApiBodyOverride(deepJson);
 		JsonNode deepResult = callTool("shop__getOrder", Map.of("path", Map.of("orderId", "ord-deep")));
 		assertToolError(deepResult, "REDACTION_FAILED", false);
 
-		// 5. UPSTREAM_ERROR (502 HTML with PII stripped & redacted, retryable=true)
 		mockUpstream.setOpenApiStatusOverride(502);
 		mockUpstream.setOpenApiBodyOverride("<html><body>Gateway down for alice@example.com</body></html>");
 		JsonNode upstreamErr = callTool("shop__getOrder", Map.of("path", Map.of("orderId", "ord-502")));
@@ -421,8 +397,6 @@ class McpEndToEndIT {
 
 	@Test
 	void executesClientCredentialsReadToolWithCachingAnd401RetryOnce() {
-		// First call mints a client-credentials access token (zero DB row in
-		// oauth_tokens)
 		JsonNode first = callTool("billing__listOrders", Map.of());
 		assertThat(first.path("isError").booleanValue()).isFalse();
 		assertThat(extractToolText(first)).contains("ord-1001")
@@ -432,13 +406,10 @@ class McpEndToEndIT {
 		assertThat(tokenCallsAfterFirst).isEqualTo(1);
 		assertThat(mockUpstream.lastAuthHeader()).isEqualTo("Bearer cc-access-1");
 
-		// Second call reuses cached access token without calling /oauth/token again
 		JsonNode second = callTool("billing__listOrders", Map.of());
 		assertThat(second.path("isError").booleanValue()).isFalse();
 		assertThat(mockUpstream.clientCredentialsCalls()).isEqualTo(tokenCallsAfterFirst);
 
-		// Upstream 401 triggers READ-only force-refresh and retries once with a fresh
-		// token
 		mockUpstream.setFailNextOpenApiWith401(true);
 		JsonNode recovered = callTool("billing__listOrders", Map.of());
 		assertThat(recovered.path("isError").booleanValue()).isFalse();

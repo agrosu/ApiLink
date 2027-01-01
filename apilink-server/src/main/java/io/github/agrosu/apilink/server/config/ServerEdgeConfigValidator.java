@@ -16,12 +16,6 @@ import org.springframework.core.env.Environment;
 import org.springframework.core.env.Profiles;
 import org.springframework.stereotype.Component;
 
-/**
- * Fail-closed startup validator for standalone {@code apilink-server} edge security and
- * browser-bound OAuth setup settings (MCP/admin bearer tokens, MCP request byte cap,
- * opt-in MCP CORS origins, and OAuth public callback URL / state TTL / public rate
- * limit).
- */
 @Component
 public class ServerEdgeConfigValidator implements InitializingBean {
 

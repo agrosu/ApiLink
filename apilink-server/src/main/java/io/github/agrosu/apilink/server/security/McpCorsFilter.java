@@ -27,20 +27,6 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.web.filter.OncePerRequestFilter;
 
-/**
- * Non-{@code @Component} pre-auth opt-in fail-closed CORS filter instantiated strictly on
- * Chain 1 ({@code /mcp}, {@code /mcp/**}) inside {@link SecurityConfig}.
- * <ul>
- * <li>When {@code apilink.security.allowed-mcp-origins} is empty, emits zero
- * {@code Access-Control-*} headers and lets requests fail closed downstream.</li>
- * <li>Enforces case-insensitive exact origin matching and fail-closed
- * duplicate-{@code Origin} rejection.</li>
- * <li>Handles unauthenticated {@code OPTIONS} preflights with a bounded per-IP rate limit
- * ({@value #PREFLIGHT_REQUESTS_PER_MINUTE} req/min, max
- * {@value #MAX_PREFLIGHT_IP_BUCKETS} entries) and strict method/header allowlists.</li>
- * <li>Never sets {@code Access-Control-Allow-Credentials: true}.</li>
- * </ul>
- */
 public final class McpCorsFilter extends OncePerRequestFilter {
 
 	public static final int PREFLIGHT_REQUESTS_PER_MINUTE = 120;
@@ -90,7 +76,10 @@ public final class McpCorsFilter extends OncePerRequestFilter {
 			for (String origin : allowedOrigins) {
 				if (origin != null && !origin.isBlank()) {
 					String trimmed = origin.trim();
-					originsMap.putIfAbsent(trimmed.toLowerCase(Locale.ROOT), trimmed);
+					String normalizedKey = trimmed.toLowerCase(Locale.ROOT);
+					if (!originsMap.containsKey(normalizedKey)) {
+						originsMap.put(normalizedKey, trimmed);
+					}
 				}
 			}
 		}
@@ -132,7 +121,6 @@ public final class McpCorsFilter extends OncePerRequestFilter {
 			throws IOException {
 		String correlationId = McpRequestGuardFilter.resolveCorrelationId(request);
 
-		// 1. Bounded per-IP preflight rate limit
 		String clientIp = request.getRemoteAddr() == null ? "unknown" : request.getRemoteAddr();
 		Bucket bucket = preflightBuckets.get(clientIp, ignored -> createPreflightBucket());
 		ConsumptionProbe probe = bucket.tryConsumeAndReturnRemaining(1L);
@@ -150,7 +138,6 @@ public final class McpCorsFilter extends OncePerRequestFilter {
 			return;
 		}
 
-		// 2. Origin allowlist (rejects duplicate, blank, or unlisted Origin)
 		if (!originCheck.valid()) {
 			auditLogger.logAuthRejected(request.getRequestURI(), HttpServletResponse.SC_FORBIDDEN,
 					"DISALLOWED_MCP_ORIGIN", correlationId);
@@ -158,7 +145,6 @@ public final class McpCorsFilter extends OncePerRequestFilter {
 			return;
 		}
 
-		// 3. Requested method check
 		if (!isRequestedMethodAllowed(request)) {
 			auditLogger.logAuthRejected(request.getRequestURI(), HttpServletResponse.SC_FORBIDDEN,
 					"DISALLOWED_CORS_METHOD", correlationId);
@@ -166,7 +152,6 @@ public final class McpCorsFilter extends OncePerRequestFilter {
 			return;
 		}
 
-		// 4. Requested headers check
 		if (!areRequestedHeadersAllowed(request)) {
 			auditLogger.logAuthRejected(request.getRequestURI(), HttpServletResponse.SC_FORBIDDEN,
 					"DISALLOWED_CORS_HEADER", correlationId);
@@ -174,8 +159,6 @@ public final class McpCorsFilter extends OncePerRequestFilter {
 			return;
 		}
 
-		// 5. Valid preflight -> 204 No Content with exact allow headers
-		// (Access-Control-Allow-Credentials omitted)
 		response.setStatus(HttpServletResponse.SC_NO_CONTENT);
 		response.setHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, originCheck.matchedOrigin());
 		response.setHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_METHODS, ALLOW_METHODS);

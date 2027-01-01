@@ -5,11 +5,6 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 
-/**
- * Immutable metadata for a single OpenAPI parameter ({@code path}, {@code query}, or
- * {@code header}) after path-level and operation-level merging and selective schema
- * compaction.
- */
 public record OpenApiParameterSpec(String name, String location, boolean required, Map<String, Object> schema,
 		String style, boolean explode) {
 

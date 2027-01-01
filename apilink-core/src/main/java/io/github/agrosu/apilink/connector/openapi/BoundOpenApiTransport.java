@@ -32,7 +32,6 @@ import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 
-/** Applies request-local time limits without changing shared connection pool settings. */
 final class BoundOpenApiTransport implements AutoCloseable {
 
 	private static final int MAX_IN_FLIGHT = 64;
@@ -177,7 +176,6 @@ final class BoundOpenApiTransport implements AutoCloseable {
 			}
 		}
 
-		// HC5 5.6.5 uses this per-request override when connecting a pooled endpoint.
 		@SuppressWarnings("deprecation")
 		HttpClientContext context(RequestConfig defaults) {
 			long remaining = remainingNanos();

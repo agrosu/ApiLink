@@ -31,6 +31,10 @@ spring:
     hikari:
       maximum-pool-size: 10
       connection-timeout: 3000
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
   ai:
     mcp:
       server:

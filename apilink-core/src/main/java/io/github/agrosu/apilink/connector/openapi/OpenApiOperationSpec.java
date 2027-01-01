@@ -10,10 +10,6 @@ import java.util.Objects;
 import io.github.agrosu.apilink.spi.ActionType;
 import io.github.agrosu.apilink.spi.ToolDefinition;
 
-/**
- * Immutable compiled representation of a single active OpenAPI 3.x operation exposed as
- * an MCP tool.
- */
 public record OpenApiOperationSpec(String operationId, String toolName, String serviceId, String summary,
 		String description, String httpMethod, String pathTemplate, ActionType actionType,
 		List<OpenApiParameterSpec> parameters, String requestBodyContentType, boolean requestBodyRequired,

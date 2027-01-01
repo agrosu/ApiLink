@@ -8,11 +8,6 @@ import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.EnvironmentAware;
 import org.springframework.core.env.Environment;
 
-/**
- * Excludes Spring Boot 4.2.0 modular JDBC and Flyway auto-configurations when
- * {@code apilink.oauth.enabled} is not {@code true}, allowing static-only deployments to
- * boot with zero PostgreSQL dependencies.
- */
 public final class OAuthAutoConfigurationImportFilter implements AutoConfigurationImportFilter, EnvironmentAware {
 
 	private static final String OAUTH_ENABLED_PROPERTY = "apilink.oauth.enabled";
@@ -23,6 +18,9 @@ public final class OAuthAutoConfigurationImportFilter implements AutoConfigurati
 			"org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerAutoConfiguration",
 			"org.springframework.boot.jdbc.autoconfigure.JdbcClientAutoConfiguration",
 			"org.springframework.boot.jdbc.autoconfigure.JdbcTemplateAutoConfiguration",
+			"org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration",
+			"org.springframework.boot.hibernate.autoconfigure.metrics.HibernateMetricsAutoConfiguration",
+			"org.springframework.boot.data.jpa.autoconfigure.DataJpaRepositoriesAutoConfiguration",
 			"org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration");
 
 	private Environment environment;

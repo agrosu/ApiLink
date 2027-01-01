@@ -38,18 +38,6 @@ import org.springframework.web.context.support.WebApplicationContextUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
 import tools.jackson.databind.ObjectMapper;
 
-/**
- * Configures three ordered stateless Spring Security filter chains:
- * <ol>
- * <li>{@code @Order(1)} {@code /mcp/**} — opt-in pre-auth CORS, runtime MCP bearer
- * authentication, origin/body guard, and unknown-tool audit</li>
- * <li>{@code @Order(2)} {@code /admin/**} — admin introspection and OAuth setup bearer
- * authentication</li>
- * <li>{@code @Order(3)} catch-all — permits {@code /oauth/launch/*},
- * {@code /oauth/*\/callback}, and Actuator endpoints strictly on the dedicated management
- * server namespace; denies all else ({@code 403})</li>
- * </ol>
- */
 @Configuration(proxyBeanMethods = false)
 @EnableWebSecurity
 public class SecurityConfig {
@@ -162,10 +150,6 @@ public class SecurityConfig {
 		response.getWriter().write("{\"error\":\"" + reason + "\"}");
 	}
 
-	/**
-	 * Constant-time Bearer token authentication filter comparing SHA-256 digests via
-	 * {@link MessageDigest#isEqual(byte[], byte[])} to prevent token-length timing leaks.
-	 */
 	private static final class BearerTokenAuthFilter extends OncePerRequestFilter {
 
 		private final List<byte[]> expectedTokenDigests;

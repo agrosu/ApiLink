@@ -177,7 +177,6 @@ class OAuth2TokenClientTest {
 				});
 		}
 
-		// 429 with X-Rate-Limit-Reset epoch seconds (120s in the future)
 		responseStatus.set(429);
 		responseBody.set("{\"error\":\"slow_down\"}");
 		long reset120 = NOW.getEpochSecond() + 120L;
@@ -190,25 +189,21 @@ class OAuth2TokenClientTest {
 				assertThat(tex.retryAfterSeconds()).isEqualTo(120L);
 			});
 
-		// 429 with Retry-After takes precedence over X-Rate-Limit-Reset
 		responseHeaders.set(Map.of("Retry-After", "25", "X-Rate-Limit-Reset", String.valueOf(reset120)));
 		assertThatThrownBy(() -> client.requestClientCredentialsToken("billing"))
 			.isInstanceOf(OAuth2TokenClient.TokenExchangeException.class)
 			.satisfies(ex -> assertThat(((OAuth2TokenClient.TokenExchangeException) ex).retryAfterSeconds())
 				.isEqualTo(25L));
 
-		// Epoch milliseconds rejected (> MAX_EPOCH_SECONDS) -> falls back to default 60s
 		assertThat(OAuth2TokenClient.resolveRetryAfterSeconds(null, String.valueOf(reset120 * 1000L), FIXED_CLOCK))
 			.isEqualTo(OAuth2TokenClient.DEFAULT_RETRY_AFTER_SECONDS);
 
-		// Extreme delta or far-future epoch clamped to MAX_RETRY_AFTER_SECONDS (3600s)
 		assertThat(OAuth2TokenClient.resolveRetryAfterSeconds("999999", null, FIXED_CLOCK))
 			.isEqualTo(OAuth2TokenClient.MAX_RETRY_AFTER_SECONDS);
 		assertThat(OAuth2TokenClient.resolveRetryAfterSeconds(null, String.valueOf(NOW.getEpochSecond() + 99_999L),
 				FIXED_CLOCK))
 			.isEqualTo(OAuth2TokenClient.MAX_RETRY_AFTER_SECONDS);
 
-		// Past epoch clamped to 1s
 		assertThat(OAuth2TokenClient.resolveRetryAfterSeconds(null, String.valueOf(NOW.getEpochSecond() - 30L),
 				FIXED_CLOCK))
 			.isEqualTo(1L);

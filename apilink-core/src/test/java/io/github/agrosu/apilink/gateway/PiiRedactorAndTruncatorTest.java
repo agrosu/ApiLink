@@ -61,7 +61,6 @@ class PiiRedactorAndTruncatorTest {
 		assertThat(truncated.returnedCount()).isBetween(1, 50);
 
 		PiiRedactor.RedactionResult redacted = redactor.redact(truncated.node());
-		// Exactly 1 redacted field per surviving item (not all 100!)
 		assertThat(redacted.redactionCount()).isEqualTo(truncated.returnedCount());
 
 		String finalJson = truncator.enforceFinalBudget(redacted.node(), truncated.truncated(), maxReturnBytes);
@@ -128,12 +127,9 @@ class PiiRedactorAndTruncatorTest {
 		assertThat(preservedBeforeRedaction.get("nextPageToken").asString()).isEqualTo("tok_page_2");
 		assertThat(preservedBeforeRedaction.get("hasMore").booleanValue()).isTrue();
 		assertThat(preservedBeforeRedaction.get("totalCount").intValue()).isEqualTo(60);
-		// Oversized strings (>256 chars), array-only nested objects, empty objects, and
-		// depth-3 objects must be dropped
 		assertThat(preservedBeforeRedaction.has("oversizedSibling")).isFalse();
 		assertThat(preservedBeforeRedaction.has("includes")).isFalse();
 		assertThat(preservedBeforeRedaction.has("emptyObject")).isFalse();
-		// Depth-1 and depth-2 scalar-leaf pagination objects preserved hierarchically
 		JsonNode preservedMeta = preservedBeforeRedaction.get("meta");
 		assertThat(preservedMeta).isNotNull();
 		assertThat(preservedMeta.get("region").asString()).isEqualTo("us-east");
@@ -143,8 +139,6 @@ class PiiRedactorAndTruncatorTest {
 		assertThat(preservedMeta.get("page").get("pagination_token").asString()).isEqualTo("pg_2");
 		assertThat(preservedMeta.get("page").has("depth3")).isFalse();
 
-		// Redact after truncation and verify PII inside both top-level and nested
-		// preservedFields is redacted while pagination tokens survive
 		PiiRedactor.RedactionResult redacted = redactor.redact(outcome.node());
 		String finalJson = truncator.enforceFinalBudget(redacted.node(), outcome.truncated(), maxReturnBytes);
 		assertThat(finalJson.getBytes(StandardCharsets.UTF_8).length).isLessThanOrEqualTo(maxReturnBytes);
@@ -171,8 +165,6 @@ class PiiRedactorAndTruncatorTest {
 		for (int i = 0; i < 900; i++) {
 			ObjectNode row = objectMapper.createObjectNode();
 			row.put("id", i);
-			// Short value "a" expands to "[REDACTED]" (10 bytes) during PII redaction,
-			// forcing enforceFinalBudget to re-trim
 			row.put("email", "a");
 			items.add(row);
 		}
@@ -242,7 +234,6 @@ class PiiRedactorAndTruncatorTest {
 			.doesNotContain("eyJhbGciOiJIUzI1NiJ9")
 			.doesNotContain("EMP-424242");
 
-		// Non-PII fields preserved untouched
 		assertThat(out.get("orderDate").asString()).isEqualTo("2026-11-30");
 		assertThat(out.get("orderId").asString()).isEqualTo("ord-1001");
 		assertThat(result.redactionCount()).isGreaterThanOrEqualTo(11);
@@ -251,7 +242,6 @@ class PiiRedactorAndTruncatorTest {
 	@Test
 	void avoidsFalsePositivesOnPaginationAndMetadataFieldsWhileRedactingTruePiiSegmentsAndValues() {
 		ObjectNode root = objectMapper.createObjectNode();
-		// Non-PII pagination & metadata fields that should NOT be redacted by name
 		root.put("nextPageToken", "cursor_abc123");
 		root.put("next_page_token", "cursor_snake_456");
 		root.put("next_token", "tok_next_1");
@@ -267,12 +257,8 @@ class PiiRedactorAndTruncatorTest {
 		root.put("phoneType", "mobile");
 		root.put("authorizationsEnabled", true);
 		root.put("tokenizer", "cl100k_base");
-		// Excluded field whose string value actually contains PII -> RE2J value scanner
-		// must STILL redact the email!
 		root.put("nextPageToken", "cursor with leak alice@example.com");
 
-		// True PII fields using camelCase, snake_case, plurals, digit suffixes, and exact
-		// names that MUST be redacted
 		root.put("access_token", "ya29.secret");
 		root.put("accessTokens", "tok-list");
 		root.put("refreshTokens", "ref-list");
@@ -298,7 +284,6 @@ class PiiRedactorAndTruncatorTest {
 		PiiRedactor.RedactionResult result = redactor.redact(root);
 		JsonNode out = result.node();
 
-		// Excluded / non-segment fields preserved
 		assertThat(out.get("next_page_token").asString()).isEqualTo("cursor_snake_456");
 		assertThat(out.get("next_token").asString()).isEqualTo("tok_next_1");
 		assertThat(out.get("previous_token").asString()).isEqualTo("tok_prev_0");
@@ -314,11 +299,9 @@ class PiiRedactorAndTruncatorTest {
 		assertThat(out.get("authorizationsEnabled").booleanValue()).isTrue();
 		assertThat(out.get("tokenizer").asString()).isEqualTo("cl100k_base");
 
-		// Value-level RE2J still catches PII inside an excluded field name
 		assertThat(out.get("nextPageToken").asString()).isEqualTo("cursor with leak [REDACTED]")
 			.doesNotContain("alice@example.com");
 
-		// True PII fields redacted completely
 		assertThat(out.get("access_token").asString()).isEqualTo("[REDACTED]");
 		assertThat(out.get("accessTokens").asString()).isEqualTo("[REDACTED]");
 		assertThat(out.get("refreshTokens").asString()).isEqualTo("[REDACTED]");
@@ -369,7 +352,6 @@ class PiiRedactorAndTruncatorTest {
 		envelope.set("secrets", secrets);
 		envelope.put("nextCursor", "cur_page_2");
 
-		// 1. Direct truncator + redactor check
 		int maxReturnBytes = 16_384;
 		JsonTruncator.TruncationOutcome outcome = truncator.truncate(envelope, maxReturnBytes);
 		assertThat(outcome.truncated()).isTrue();
@@ -382,7 +364,6 @@ class PiiRedactorAndTruncatorTest {
 		assertThat(redactedNode.get("preservedFields").get("nextCursor").asString()).isEqualTo("cur_page_2");
 		assertThat(redacted.redactionCount()).isEqualTo(1);
 
-		// 2. End-to-end through ToolInvocationPipeline
 		byte[] payloadBytes = objectMapper.writeValueAsBytes(envelope);
 		ToolInvocationPipeline pipeline = pipelineReturning(200, payloadBytes);
 		ExecutionContext ctx = new ExecutionContext("default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
@@ -401,7 +382,6 @@ class PiiRedactorAndTruncatorTest {
 	void sanitizesNon2xxJsonHtmlBisectedAndOversizedErrorBodiesWithoutLeakingSecrets() {
 		ExecutionContext ctx = new ExecutionContext("default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
 
-		// 1. JSON 400 echoing sensitive password/api_secret fields
 		byte[] jsonErr = "{\"error\":\"invalid_credentials\",\"password\":\"superSecret123\",\"api_secret\":\"sk_live_999\"}"
 			.getBytes(StandardCharsets.UTF_8);
 		InvocationResult jsonRes = pipelineReturning(400, jsonErr)
@@ -413,8 +393,6 @@ class PiiRedactorAndTruncatorTest {
 			.doesNotContain("superSecret123")
 			.doesNotContain("sk_live_999");
 
-		// 2. HTML error page with >1200 bytes of tags before an email (previously
-		// bisected at 1024 bytes)
 		String htmlPage = "<html><head><meta name=\"pad\" content=\"" + "a".repeat(1200)
 				+ "\"></head><body>Failure for alice.smith@example.com</body></html>";
 		InvocationResult htmlRes = pipelineReturning(500, htmlPage.getBytes(StandardCharsets.UTF_8))
@@ -424,8 +402,6 @@ class PiiRedactorAndTruncatorTest {
 			.doesNotContain("alice.smith")
 			.doesNotContain("example.com");
 
-		// 3. Large text body with an email straddling the 16 KiB sample boundary ->
-		// bisected fragment dropped
 		String largeText = "<html><head><meta name=\"p\" content=\"" + "x".repeat(16_340) + "\"></head><body>user "
 				+ "secret.user@corp.example.com" + " failed</body></html>";
 		InvocationResult largeRes = pipelineReturning(502, largeText.getBytes(StandardCharsets.UTF_8))
@@ -433,14 +409,11 @@ class PiiRedactorAndTruncatorTest {
 		String largeMsg = ((InvocationResult.Denied) largeRes).message();
 		assertThat(largeMsg).doesNotContain("secret.user").doesNotContain("corp.example");
 
-		// 4. Oversized (>64 KiB) JSON error fails closed to status-only prefix
 		String hugeJson = "{\"password\":\"leak-me\",\"blob\":\"" + "z".repeat(70_000) + "\"}";
 		InvocationResult hugeJsonRes = pipelineReturning(500, hugeJson.getBytes(StandardCharsets.UTF_8))
 			.invoke(new ToolCall("shop__ack", "shop", Map.of(), ctx));
 		assertThat(((InvocationResult.Denied) hugeJsonRes).message()).isEqualTo("Upstream returned HTTP 500");
 
-		// 5. Surrogate pair (emoji) at the 256-char summary boundary does not produce
-		// unpaired high surrogate
 		String emojiMsg = "E".repeat(226) + "\uD83D\uDE80" + "tail-overflow";
 		InvocationResult emojiRes = pipelineReturning(400, emojiMsg.getBytes(StandardCharsets.UTF_8))
 			.invoke(new ToolCall("shop__ack", "shop", Map.of(), ctx));
@@ -494,7 +467,6 @@ class PiiRedactorAndTruncatorTest {
 
 	@Test
 	void redactsTenKiBAdversarialInputUnder50MsWithRe2jLinearTimeGuarantee() {
-		// Adversarial backtracking-hostile input (10 KiB)
 		String adversarial = ("a".repeat(200) + "@b.c." + "9".repeat(50) + " Bearer " + "x".repeat(120) + " ")
 			.repeat(28);
 		assertThat(adversarial.length()).isGreaterThanOrEqualTo(10_240);
@@ -502,7 +474,6 @@ class PiiRedactorAndTruncatorTest {
 		ObjectNode doc = objectMapper.createObjectNode();
 		doc.put("payload", adversarial);
 
-		// Warm-up JIT
 		redactor.redact(doc);
 
 		long startNanos = System.nanoTime();
@@ -550,17 +521,14 @@ class PiiRedactorAndTruncatorTest {
 				TimeMeter.SYSTEM_MILLISECONDS);
 		OwnerServiceKey key = new OwnerServiceKey("default", "shop");
 
-		// Minute limit = 2, hour limit = 3
 		assertThat(limiter.tryConsume(key, ActionType.WRITE).allowed()).isTrue();
 		assertThat(limiter.tryConsume(key, ActionType.WRITE).allowed()).isTrue();
 		RateLimiter.RateLimitDecision third = limiter.tryConsume(key, ActionType.WRITE);
 		assertThat(third.allowed()).isFalse();
 		assertThat(third.retryAfterSeconds()).isGreaterThanOrEqualTo(1L);
 
-		// Read bucket is completely independent
 		assertThat(limiter.tryConsume(key, ActionType.READ).allowed()).isTrue();
 
-		// Bounded Caffeine cache caps entries for many distinct OwnerServiceKeys
 		Bucket4jRateLimiter bounded = new Bucket4jRateLimiter(new ApiLinkProperties.RateLimitProperties(10, 2, 3),
 				TimeMeter.SYSTEM_MILLISECONDS, 50L);
 		for (int i = 0; i < 300; i++) {
@@ -589,10 +557,6 @@ class PiiRedactorAndTruncatorTest {
 
 	@Test
 	void pipelineReportsTruncatedTrueWhenPostRedactionExpansionTriggersEnforceFinalBudget() {
-		// Build an array under the 90% pre-redaction threshold (24576 * 0.90 = 22118)
-		// whose redaction
-		// expands short "email":"a" values to "[REDACTED]" (+9 bytes each), pushing it
-		// over 24576 bytes!
 		ObjectNode envelope = objectMapper.createObjectNode();
 		ArrayNode items = objectMapper.createArrayNode();
 		for (int i = 0; i < 820; i++) {
@@ -603,8 +567,6 @@ class PiiRedactorAndTruncatorTest {
 		}
 		envelope.set("items", items);
 		byte[] rawBytes = objectMapper.writeValueAsBytes(envelope);
-		// Verify precondition: fits in pre-redaction 90% budget (<= 22118), expands past
-		// 24576 after redaction
 		assertThat(rawBytes.length).isLessThanOrEqualTo(22_118);
 
 		ToolInvocationPipeline pipeline = pipelineReturning(200, rawBytes);
@@ -657,13 +619,11 @@ class PiiRedactorAndTruncatorTest {
 		assertThat(o1).isEqualTo(o2).hasSameHashCodeAs(o2);
 		assertThat(o1.toString()).contains("rawBodyBytes=5B").doesNotContain("[B@");
 
-		// ToolCall.toString() must never print raw argument values
 		ExecutionContext ctx = new ExecutionContext("default", "MCP_CLIENT", "runtime-token", "c-1", "m-1", "r-1");
 		ToolCall sensitiveCall = new ToolCall("shop__pay", "shop", Map.of("body", Map.of("password", "topSecret999")),
 				ctx);
 		assertThat(sensitiveCall.toString()).contains("argumentKeys=[body]").doesNotContain("topSecret999");
 
-		// Bucket4jRateLimiter wires custom TimeMeter into Caffeine eviction ticker
 		java.util.concurrent.atomic.AtomicLong fakeTimeNanos = new java.util.concurrent.atomic.AtomicLong(
 				1_000_000_000L);
 		TimeMeter fakeMeter = new TimeMeter() {
@@ -682,7 +642,6 @@ class PiiRedactorAndTruncatorTest {
 		assertThat(timedLimiter.tryConsume(new OwnerServiceKey("owner-ttl", "shop"), ActionType.READ).allowed())
 			.isTrue();
 		assertThat(timedLimiter.estimatedReadBucketCount()).isEqualTo(1L);
-		// Advance custom TimeMeter beyond 2-hour expireAfterAccess window
 		fakeTimeNanos.addAndGet(Bucket4jRateLimiter.BUCKET_EXPIRE_AFTER_ACCESS.plusMinutes(5).toNanos());
 		assertThat(timedLimiter.estimatedReadBucketCount()).isZero();
 	}
@@ -708,8 +667,6 @@ class PiiRedactorAndTruncatorTest {
 		ApiLinkProperties props = new ApiLinkProperties(1, null, null, ApiLinkProperties.DefaultsProperties.standard(),
 				Map.of("custom", customSvc, "other", defaultSvc));
 
-		// 1. Per-service Bucket4jRateLimiter enforces custom readPerMinute=2 while
-		// 'other' uses default 60
 		Bucket4jRateLimiter limiter = new Bucket4jRateLimiter(props, TimeMeter.SYSTEM_MILLISECONDS);
 		OwnerServiceKey customKey = new OwnerServiceKey("default", "custom");
 		OwnerServiceKey otherKey = new OwnerServiceKey("default", "other");
@@ -720,8 +677,6 @@ class PiiRedactorAndTruncatorTest {
 			assertThat(limiter.tryConsume(otherKey, ActionType.READ).allowed()).isTrue();
 		}
 
-		// 2. Per-service additive PiiRedactor redacts global email + custom taxId &
-		// CUST-12345678 only for 'custom'
 		PiiRedactor serviceRedactor = new PiiRedactor(props);
 		JsonNode sample = objectMapper.readTree(
 				"{\"email\":\"a@b.com\",\"taxId\":\"99-887766\",\"note\":\"Ref CUST-12345678\",\"next_token\":\"t1\"}");
@@ -737,8 +692,6 @@ class PiiRedactorAndTruncatorTest {
 		assertThat(otherOut.get("taxId").asString()).isEqualTo("99-887766");
 		assertThat(otherOut.get("note").asString()).isEqualTo("Ref CUST-12345678");
 
-		// 3. ToolInvocationPipeline enforces per-service maxResponseReturnBytes (16384)
-		// and service-scoped error redaction
 		OpenApiOperationSpec customOp = new OpenApiOperationSpec("custom__get", "custom", "Get", "GET", "/get",
 				ActionType.READ, List.of(), null, false,
 				Map.of("type", "object", "additionalProperties", false, "properties", Map.of()));
@@ -756,8 +709,6 @@ class PiiRedactorAndTruncatorTest {
 				mockCreds, new ResponseProjector(props), truncator, serviceRedactor,
 				new AuditLogger(new SimpleMeterRegistry()), objectMapper);
 
-		// 3a. 20 KB single non-array object fits default 24576, but fails closed under
-		// custom's 16384 cap!
 		byte[] twentyKbObject = ("{\"blob\":\"" + "z".repeat(19_000) + "\"}").getBytes(StandardCharsets.UTF_8);
 		when(mockConnector.execute(any(), any()))
 			.thenReturn(new ToolExecutionOutput(200, twentyKbObject, "application/json", "r-1", OptionalLong.empty()));
@@ -766,7 +717,6 @@ class PiiRedactorAndTruncatorTest {
 		assertThat(((InvocationResult.Denied) tooLarge).code())
 			.isEqualTo(ApiLinkException.ErrorCode.RESPONSE_TOO_LARGE);
 
-		// 3b. Upstream 400 JSON error redacts service-specific taxId & CUST pattern
 		byte[] jsonErr = "{\"error\":\"bad\",\"taxId\":\"TX-99\",\"detail\":\"for CUST-87654321\"}"
 			.getBytes(StandardCharsets.UTF_8);
 		when(mockConnector.execute(any(), any()))
@@ -776,7 +726,6 @@ class PiiRedactorAndTruncatorTest {
 			.doesNotContain("CUST-87654321")
 			.contains("[REDACTED]");
 
-		// 3c. Upstream 502 plain-text error redacts service-specific CUST pattern
 		byte[] textErr = "Gateway error for CUST-11223344".getBytes(StandardCharsets.UTF_8);
 		when(mockConnector.execute(any(), any()))
 			.thenReturn(new ToolExecutionOutput(502, textErr, "text/plain", "r-3", OptionalLong.empty()));

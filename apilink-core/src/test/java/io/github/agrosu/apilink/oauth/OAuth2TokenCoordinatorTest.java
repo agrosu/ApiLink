@@ -79,14 +79,11 @@ class OAuth2TokenCoordinatorTest {
 		OAuthTokenRecord staleExpired = tokenRecord("old-access", "old-refresh", NOW.minusSeconds(30), 0L);
 		OAuthTokenRecord freshRotated = tokenRecord("new-access-v1", "new-refresh-v1", NOW.plusSeconds(3600), 1L);
 
-		// 1. Hot read sees stale v0; 2. Under lock Tx 1 sees stale v0; 3. Post-CAS-miss
-		// re-read sees fresh v1
 		when(tokenVault.findToken(SHOP_KEY)).thenReturn(Optional.of(staleExpired))
 			.thenReturn(Optional.of(staleExpired))
 			.thenReturn(Optional.of(freshRotated));
 		when(tokenClient.refreshAccessToken("shop", "old-refresh"))
 			.thenThrow(OAuth2TokenClient.TokenExchangeException.permanentReauth("invalid_grant"));
-		// Another instance already bumped version 0 -> 1, so CAS returns false
 		when(tokenVault.markReauthRequired(SHOP_KEY, "invalid_grant", 0L)).thenReturn(false);
 
 		CredentialProvider.ResolvedCredential resolved = coordinator.resolve(SHOP_KEY);
@@ -134,8 +131,6 @@ class OAuth2TokenCoordinatorTest {
 
 	@Test
 	void fixedLockStripesPreventUnboundedMemoryGrowth() {
-		// Striped locks map 2,000 distinct OwnerServiceKeys into at most
-		// LOCK_STRIPE_COUNT locks
 		Set<ReentrantLock> observedLocks = new HashSet<>();
 		for (int i = 0; i < 2_000; i++) {
 			observedLocks.add(coordinator.lockFor(new OwnerServiceKey("owner-" + i, "shop")));
@@ -249,14 +244,12 @@ class OAuth2TokenCoordinatorTest {
 
 		assertThat(coordinator.forceRefreshIfVersionMatches(SHOP_KEY, 0L).tokenVersion()).hasValue(1L);
 
-		// Same epoch v1 within cooldown -> non-retryable error
 		OAuthTokenRecord v1 = tokenRecord("v1-access", "v1-refresh", NOW.plusSeconds(3600), 1L);
 		when(tokenVault.findToken(SHOP_KEY)).thenReturn(Optional.of(v1));
 		assertThatThrownBy(() -> coordinator.forceRefreshIfVersionMatches(SHOP_KEY, 1L))
 			.isInstanceOf(ApiLinkException.class)
 			.hasMessageContaining("cooldown");
 
-		// Version already bumped to v2 -> returns fresh v2 directly
 		OAuthTokenRecord v2 = tokenRecord("v2-access", "v2-refresh", NOW.plusSeconds(3600), 2L);
 		when(tokenVault.findToken(SHOP_KEY)).thenReturn(Optional.of(v2));
 		assertThat(coordinator.forceRefreshIfVersionMatches(SHOP_KEY, 1L).headerValue()).isEqualTo("Bearer v2-access");

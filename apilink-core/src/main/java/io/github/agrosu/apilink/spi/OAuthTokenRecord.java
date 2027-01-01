@@ -3,9 +3,6 @@ package io.github.agrosu.apilink.spi;
 import java.time.Instant;
 import java.util.Objects;
 
-/**
- * Immutable persistence record representing a row in {@code oauth_tokens}.
- */
 public record OAuthTokenRecord(String ownerId, String serviceId, Status status, String keyId, byte[] accessTokenIv,
 		byte[] accessTokenCt, byte[] refreshTokenIv, byte[] refreshTokenCt, String tokenType, String scopes,
 		Instant accessTokenExpiresAt, Instant refreshTokenExpiresAt, String lastErrorCode, long version,

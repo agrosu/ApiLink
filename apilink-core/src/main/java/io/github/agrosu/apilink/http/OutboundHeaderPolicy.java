@@ -10,10 +10,6 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.regex.Pattern;
 
-/**
- * Shared RFC 7230 outbound HTTP header validation policy and bounded retry/rate-limit
- * response header parsers.
- */
 public final class OutboundHeaderPolicy {
 
 	public static final long DEFAULT_RETRY_AFTER_SECONDS = 60L;
@@ -72,7 +68,6 @@ public final class OutboundHeaderPolicy {
 			return OptionalLong.of(clampRetryAfter(seconds));
 		}
 		catch (NumberFormatException ignored) {
-			// Try HTTP-date format
 		}
 		try {
 			Instant target = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();

@@ -205,8 +205,6 @@ class ApiLinkConfigValidatorTest {
 		assertThatThrownBy(() -> validator(fragmentBaseUrl).validateCore()).isInstanceOf(IllegalStateException.class)
 			.hasMessageContaining("must not contain query parameters or fragments");
 
-		// Local profile: unbracketed "::1" in allowed-hosts matches bracketed
-		// "http://[::1]:18089"
 		ApiLinkProperties localIpv6 = withService(base, "inventory",
 				new ApiLinkProperties.ServiceConfig(valid.specPath(), valid.specSha256(), "http://[::1]:18089",
 						List.of("::1"), null, null, valid.auth(), valid.expose()));
@@ -340,7 +338,6 @@ class ApiLinkConfigValidatorTest {
 		ApiLinkProperties base = staticOnlyProperties();
 		ApiLinkProperties.ServiceConfig inv = base.services().get("inventory");
 
-		// 1. Valid Phase 3 service configuration passes
 		ApiLinkProperties valid = withService(base, "inventory",
 				new ApiLinkProperties.ServiceConfig(inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(),
 						3000, 15000, inv.auth(),
@@ -353,13 +350,10 @@ class ApiLinkConfigValidatorTest {
 						new ApiLinkProperties.ServicePiiRedactionOverride(List.of("taxId"),
 								Map.of("customerCode", "CUST-[0-9]{8}"))));
 		assertThatCode(() -> validator(valid).validateCore()).doesNotThrowAnyException();
-		// default-headers values must be redacted in ServiceConfig.toString()
 		assertThat(valid.services().get("inventory").toString()).contains("defaultHeaderNames=[Accept, X-Api-Version]")
 			.doesNotContain("application/vnd.github+json")
 			.doesNotContain("2022-11-28");
 
-		// 2. default-headers rejects Accept-Encoding, Authorization, static auth header
-		// collision, and CRLF
 		for (Map<String, String> badHeaders : List.of(Map.of("Accept-Encoding", "gzip"),
 				Map.of("Authorization", "Bearer nope"), Map.of("X-Forwarded-For", "1.2.3.4"),
 				Map.of("X-Custom", "bad\r\nEvil: 1"))) {
@@ -370,28 +364,19 @@ class ApiLinkConfigValidatorTest {
 				.hasMessageContaining("default-headers");
 		}
 
-		// 3. Per-service merged effectiveRateLimit writePerHour < writePerMinute rejected
 		ApiLinkProperties badRateLimit = withService(base, "inventory",
 				new ApiLinkProperties.ServiceConfig(inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(),
 						3000, 15000, inv.auth(), inv.expose(), Map.of(), null,
-						new ApiLinkProperties.ServiceRateLimitOverride(null, 50, null), // default
-																						// writePerHour
-																						// is
-																						// 30
-																						// <
-																						// 50!
-						null));
+						new ApiLinkProperties.ServiceRateLimitOverride(null, 50, null), null));
 		assertThatThrownBy(() -> validator(badRateLimit).validateCore()).isInstanceOf(IllegalStateException.class)
 			.hasMessageContaining("effective per-instance-write-per-hour");
 
-		// 4. Per-service max-response-return-bytes out of bounds rejected
 		ApiLinkProperties badReturnBytes = withService(base, "inventory",
 				new ApiLinkProperties.ServiceConfig(inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(),
 						3000, 15000, inv.auth(), inv.expose(), Map.of(), 65_536, null, null));
 		assertThatThrownBy(() -> validator(badReturnBytes).validateCore()).isInstanceOf(IllegalStateException.class)
 			.hasMessageContaining("max-response-return-bytes");
 
-		// 5. Per-service invalid RE2J and blank extra-field-names rejected
 		ApiLinkProperties badPii = withService(base, "inventory",
 				new ApiLinkProperties.ServiceConfig(inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(),
 						3000, 15000, inv.auth(), inv.expose(), Map.of(), null, null,
@@ -400,8 +385,6 @@ class ApiLinkConfigValidatorTest {
 			.hasMessageContaining("extra-field-names[0]")
 			.hasMessageContaining("not a valid RE2J pattern");
 
-		// 6. Duplicate ToolNameAlias selector/alias, '__' in alias, and >64-char full
-		// tool name rejected
 		ApiLinkProperties badAliases = withService(base, "inventory",
 				new ApiLinkProperties.ServiceConfig(inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(),
 						3000, 15000, inv.auth(),
@@ -414,8 +397,6 @@ class ApiLinkConfigValidatorTest {
 			.hasMessageContaining("is duplicated")
 			.hasMessageContaining("exceeding 64 chars");
 
-		// 7. Response projections: both include+exclude, empty, trailing [], bare [], and
-		// depth > 16 rejected
 		ApiLinkProperties bothIncludeExclude = withService(base, "inventory", new ApiLinkProperties.ServiceConfig(
 				inv.specPath(), inv.specSha256(), inv.baseUrl(), inv.allowedHosts(), 3000, 15000, inv.auth(),
 				new ApiLinkProperties.ExposeConfig(List.of("listOrders"), List.of(), List.of(), List.of(),

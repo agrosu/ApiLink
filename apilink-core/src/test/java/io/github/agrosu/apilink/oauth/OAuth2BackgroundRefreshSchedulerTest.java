@@ -64,14 +64,12 @@ class OAuth2BackgroundRefreshSchedulerTest {
 
 	@Test
 	void dueSelectionCovers12hDefaultHalfLifetimeRuleAnd15MinuteFloor() {
-		// Unknown refresh_token_expires_at -> 12h default
 		assertThat(OAuth2TokenCoordinator
 			.isDueForBackgroundRefresh(NOW.minus(Duration.ofHours(11)).minus(Duration.ofMinutes(59)), null, 12, NOW))
 			.isFalse();
 		assertThat(OAuth2TokenCoordinator.isDueForBackgroundRefresh(NOW.minus(Duration.ofHours(12)), null, 12, NOW))
 			.isTrue();
 
-		// Known refresh_token_expires_at (4h lifetime) -> half-life = 2h
 		Instant lastRefreshed = NOW.minus(Duration.ofHours(2));
 		Instant expires4hLater = lastRefreshed.plus(Duration.ofHours(4));
 		assertThat(OAuth2TokenCoordinator.isDueForBackgroundRefresh(lastRefreshed, expires4hLater, 12,
@@ -79,7 +77,6 @@ class OAuth2BackgroundRefreshSchedulerTest {
 			.isFalse();
 		assertThat(OAuth2TokenCoordinator.isDueForBackgroundRefresh(lastRefreshed, expires4hLater, 12, NOW)).isTrue();
 
-		// Very short reported lifetime (10m) -> 15-minute floor prevents refresh storms
 		Instant shortStart = NOW.minus(Duration.ofMinutes(14));
 		assertThat(OAuth2TokenCoordinator.isDueForBackgroundRefresh(shortStart, shortStart.plus(Duration.ofMinutes(10)),
 				12, NOW))
@@ -88,7 +85,6 @@ class OAuth2BackgroundRefreshSchedulerTest {
 				NOW.minus(Duration.ofMinutes(5)), 12, NOW))
 			.isTrue();
 
-		// Long reported lifetime (30d) -> capped by keep-alive interval (12h)
 		Instant longStart = NOW.minus(Duration.ofHours(12));
 		assertThat(OAuth2TokenCoordinator.isDueForBackgroundRefresh(longStart, longStart.plus(Duration.ofDays(30)), 12,
 				NOW))
@@ -103,13 +99,9 @@ class OAuth2BackgroundRefreshSchedulerTest {
 				tokenCoordinator, auditLogger, FIXED_CLOCK);
 
 		List<OAuthTokenStatusRecord> candidates = new ArrayList<>();
-		// Disabled service -> skipped
 		candidates.add(statusRow("owner-disabled", "disabledSvc", NOW.minus(Duration.ofHours(20)), null, null));
-		// Active lease/backoff in future -> skipped
 		candidates.add(statusRow("owner-leased", "shop", NOW.minus(Duration.ofHours(20)), null, NOW.plusSeconds(120)));
-		// Not due yet -> skipped
 		candidates.add(statusRow("owner-fresh", "shop", NOW.minus(Duration.ofHours(2)), null, null));
-		// 30 due rows -> capped at 25
 		for (int i = 0; i < 30; i++) {
 			candidates.add(statusRow("owner-" + i, "shop", NOW.minus(Duration.ofHours(13)), null, null));
 		}
@@ -216,8 +208,6 @@ class OAuth2BackgroundRefreshSchedulerTest {
 		ExecutorService stopper = Executors.newSingleThreadExecutor();
 		try {
 			Future<?> stopFuture = stopper.submit((Runnable) scheduler::stop);
-			// stop() must wait while the in-flight sweep is still executing on the
-			// scheduler thread
 			Thread.sleep(100);
 			assertThat(stopFuture.isDone()).isFalse();
 

@@ -19,11 +19,6 @@ import io.github.agrosu.apilink.spi.RateLimiter;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-/**
- * In-memory Bucket4j {@link RateLimiter} enforcing per-service read quotas and atomic
- * multi-bandwidth write budgets (minute + hourly in a single bucket so hourly denials
- * never drain minute tokens), backed by bounded Caffeine caches.
- */
 @Component
 public class Bucket4jRateLimiter implements RateLimiter {
 

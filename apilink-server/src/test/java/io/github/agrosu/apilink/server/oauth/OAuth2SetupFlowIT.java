@@ -119,7 +119,7 @@ class OAuth2SetupFlowIT {
 	MockMvc mockMvc;
 
 	@Autowired
-	JdbcTokenVault tokenVault;
+	JpaTokenVault tokenVault;
 
 	@Autowired
 	OAuth2TokenCoordinator tokenCoordinator;
@@ -142,7 +142,6 @@ class OAuth2SetupFlowIT {
 
 	@Test
 	void completesEndToEndCuj1WithParallelTabCookieIsolationAndQueryScrubbing() throws Exception {
-		// Start two flows in parallel (shop + shop2)
 		String shopLaunchPath = startFlow("shop");
 		String shop2LaunchPath = startFlow("shop2");
 
@@ -160,7 +159,6 @@ class OAuth2SetupFlowIT {
 			return req;
 		})).andExpect(status().isFound()).andReturn();
 
-		// Verify per-service cookie Path isolation
 		String shopSetCookie = shopLaunch.getResponse().getHeader(HttpHeaders.SET_COOKIE);
 		String shop2SetCookie = shop2Launch.getResponse().getHeader(HttpHeaders.SET_COOKIE);
 		assertThat(shopSetCookie).contains("Path=/oauth/shop/callback").contains("HttpOnly").contains("SameSite=Lax");
@@ -177,14 +175,11 @@ class OAuth2SetupFlowIT {
 		Cookie shopCookie = new Cookie(OAuth2SetupController.BINDING_COOKIE_NAME, extractCookieValue(shopSetCookie));
 		Cookie shop2Cookie = new Cookie(OAuth2SetupController.BINDING_COOKIE_NAME, extractCookieValue(shop2SetCookie));
 
-		// Replaying the consumed launch ticket must fail closed with 403
 		mockMvc.perform(get(shopLaunchPath).with(req -> {
 			req.setRemoteAddr("10.0.1.1");
 			return req;
 		})).andExpect(status().isForbidden());
 
-		// Callback with wrong cookie must fail closed with 403 (and must NOT consume
-		// valid flow!)
 		mockMvc.perform(get("/oauth/shop/callback").param("code", "auth-code-shop")
 			.param("state", shopQuery.get("state"))
 			.cookie(shop2Cookie)
@@ -193,7 +188,6 @@ class OAuth2SetupFlowIT {
 				return req;
 			})).andExpect(status().isForbidden());
 
-		// Complete both callbacks cleanly with their respective isolated cookies
 		MvcResult shopCallback = mockMvc.perform(get("/oauth/shop/callback").queryParam("code", "auth-code-shop")
 			.queryParam("state", shopQuery.get("state"))
 			.cookie(shopCookie)
@@ -207,8 +201,6 @@ class OAuth2SetupFlowIT {
 			.andReturn();
 
 		assertThat(shopCallback.getResponse().getHeader(HttpHeaders.SET_COOKIE)).contains("Max-Age=0");
-		// Verify OAuthQueryScrubbingFilter masked query string without breaking
-		// @RequestParam binding
 		assertThat(shopCallback.getRequest().getAttribute(OAuthQueryScrubbingFilter.SANITIZED_URI_ATTRIBUTE))
 			.isEqualTo("/oauth/shop/callback");
 
@@ -235,7 +227,6 @@ class OAuth2SetupFlowIT {
 	void handlesRfc6749ErrorCallbackWithoutLeakingErrorDescription() throws Exception {
 		String launchPath = startFlow("shop");
 
-		// V2 migration: pre-launch row has NULL state_hash and NULL browser_binding_hash
 		Long nullStateRows = jdbcClient
 			.sql("SELECT COUNT(*) FROM oauth_pending_flows WHERE state_hash IS NULL AND browser_binding_hash IS NULL")
 			.query(Long.class)
@@ -250,8 +241,6 @@ class OAuth2SetupFlowIT {
 		Cookie bindingCookie = new Cookie(OAuth2SetupController.BINDING_COOKIE_NAME,
 				extractCookieValue(launch.getResponse().getHeader(HttpHeaders.SET_COOKIE)));
 
-		// 1. Forged/cookie-less error callback must NOT delete the legitimate user's
-		// pending flow
 		MvcResult unauthenticatedError = mockMvc
 			.perform(get("/oauth/shop/callback").queryParam("error", "access_denied")
 				.queryParam("error_description", "sensitive-idp-secret-detail")
@@ -270,8 +259,6 @@ class OAuth2SetupFlowIT {
 		Long stillPending = jdbcClient.sql("SELECT COUNT(*) FROM oauth_pending_flows").query(Long.class).single();
 		assertThat(stillPending).isEqualTo(1L);
 
-		// 2. Error callback WITH matching browser-binding cookie cleanly deletes the
-		// pending flow and clears cookie
 		MvcResult boundError = mockMvc.perform(get("/oauth/shop/callback").queryParam("error", "access_denied")
 			.queryParam("error_description", "sensitive-idp-secret-detail")
 			.queryParam("state", query.get("state"))
@@ -293,7 +280,6 @@ class OAuth2SetupFlowIT {
 
 	@Test
 	void rotatesTokenVaultRowsToActiveEncryptionKeyAndEnforcesAdminAuth() throws Exception {
-		// Seed a token encrypted under the old key "v1"
 		io.github.agrosu.apilink.spi.TokenCipher.EncryptedPayload encAccess = tokenCipher.encrypt("v1",
 				"legacy-access-secret".getBytes(StandardCharsets.UTF_8),
 				AesGcmKeyRingTokenCipher.accessTokenAad("default", "shop"));
@@ -305,12 +291,10 @@ class OAuth2SetupFlowIT {
 				"orders.read", java.time.Instant.now().plusSeconds(3600), java.time.Instant.now().plusSeconds(86400),
 				null, 0L, java.time.Instant.now()));
 
-		// Runtime MCP token must be rejected with 401
 		mockMvc.perform(post("/admin/oauth/rotate-keys").header(HttpHeaders.AUTHORIZATION, "Bearer " + MCP_TOKEN))
 			.andExpect(status().isUnauthorized())
 			.andExpect(header().string(HttpHeaders.WWW_AUTHENTICATE, "Bearer"));
 
-		// Admin token rotates the v1 row to active key v2
 		MvcResult firstRotate = mockMvc
 			.perform(post("/admin/oauth/rotate-keys").header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
 			.andExpect(status().isOk())
@@ -326,7 +310,6 @@ class OAuth2SetupFlowIT {
 		assertThat(rotated.keyId()).isEqualTo("v2");
 		assertThat(rotated.version()).isEqualTo(0L);
 
-		// Verify decryption succeeds using ONLY v2 (proving v1 can be retired safely)
 		AesGcmKeyRingTokenCipher v2OnlyCipher = new AesGcmKeyRingTokenCipher(
 				Map.of("v2", "YXBpbGluay1sb2NhbC1kZXYtYWVzLTI1Ni1rZXktMDI="));
 		String decryptedAccess = new String(v2OnlyCipher.decrypt(rotated.keyId(), rotated.accessTokenIv(),
@@ -338,7 +321,6 @@ class OAuth2SetupFlowIT {
 		assertThat(decryptedAccess).isEqualTo("legacy-access-secret");
 		assertThat(decryptedRefresh).isEqualTo("legacy-refresh-secret");
 
-		// Second invocation is idempotent (no remaining non-v2 rows)
 		MvcResult secondRotate = mockMvc
 			.perform(post("/admin/oauth/rotate-keys").header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
 			.andExpect(status().isOk())
@@ -348,8 +330,6 @@ class OAuth2SetupFlowIT {
 		assertThat(secondBody.get("skippedCount").intValue()).isZero();
 		assertThat(secondBody.get("failedCount").intValue()).isZero();
 
-		// Force-refresh after key-only rotation must still run because semantic version
-		// stayed 0
 		mockUpstream.setTokenDelayMs(0);
 		mockUpstream.setRefreshMode(MockUpstreamServer.RefreshMode.ROTATE_REFRESH);
 		io.github.agrosu.apilink.spi.CredentialProvider.ResolvedCredential forced = tokenCoordinator
@@ -380,12 +360,8 @@ class OAuth2SetupFlowIT {
 		try {
 			java.util.concurrent.Future<io.github.agrosu.apilink.spi.CredentialProvider.ResolvedCredential> inFlight = pool
 				.submit(() -> tokenCoordinator.resolve(shopKey));
-			// Let refresh complete Tx 1 (reading version 0, key v1) and enter slow IdP
-			// HTTP call
 			Thread.sleep(100);
 
-			// Simulate a peer replica running key-only rotation (v1 -> v2) directly
-			// against Postgres while HTTP is in flight
 			OAuthTokenRecord snapshot = tokenVault.findToken(shopKey).orElseThrow();
 			io.github.agrosu.apilink.spi.TokenCipher.EncryptedPayload reencAccess = tokenCipher.encrypt("v2",
 					"expired-access-v0".getBytes(StandardCharsets.UTF_8),
@@ -401,8 +377,6 @@ class OAuth2SetupFlowIT {
 			assertThat(rotated).isTrue();
 			assertThat(tokenVault.findToken(shopKey).orElseThrow().version()).isEqualTo(0L);
 
-			// In-flight refresh must succeed its Tx 2 CAS (version 0 -> 1) and persist
-			// the newly rotated refresh token
 			io.github.agrosu.apilink.spi.CredentialProvider.ResolvedCredential resolved = inFlight.get(5,
 					java.util.concurrent.TimeUnit.SECONDS);
 			assertThat(resolved.headerValue()).startsWith("Bearer access-refreshed-");
@@ -432,7 +406,6 @@ class OAuth2SetupFlowIT {
 			return req;
 		})).andExpect(status().isForbidden());
 
-		// Exhaust 10 req/min quota from a dedicated test IP
 		for (int i = 0; i < 10; i++) {
 			mockMvc.perform(get("/oauth/launch/nonexistent-" + i).with(req -> {
 				req.setRemoteAddr("10.0.9.99");
@@ -447,12 +420,10 @@ class OAuth2SetupFlowIT {
 
 	@Test
 	void enforcesRuntimeVsAdminTokenSeparationAndBlocksMainPortActuator() throws Exception {
-		// MCP token rejected on admin endpoint
 		mockMvc.perform(post("/admin/oauth/shop/start").header(HttpHeaders.AUTHORIZATION, "Bearer " + MCP_TOKEN))
 			.andExpect(status().isUnauthorized())
 			.andExpect(header().string(HttpHeaders.WWW_AUTHENTICATE, "Bearer"));
 
-		// Admin token rejected on /mcp endpoint
 		mockMvc
 			.perform(post("/mcp").header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN)
 				.header(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE + ", " + MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -461,14 +432,11 @@ class OAuth2SetupFlowIT {
 			.andExpect(status().isUnauthorized())
 			.andExpect(header().string(HttpHeaders.WWW_AUTHENTICATE, "Bearer"));
 
-		// /actuator/prometheus on main port 8080 must return 403 Forbidden
 		mockMvc.perform(get("/actuator/prometheus")).andExpect(status().isForbidden());
 	}
 
 	@Test
 	void inspectsServicesAndOAuthStatusLifecycleAndUnlinksIdempotently() throws Exception {
-		// 1. GET /admin/services requires admin token and returns sorted secret-free
-		// services
 		mockMvc.perform(get("/admin/services").header(HttpHeaders.AUTHORIZATION, "Bearer " + MCP_TOKEN))
 			.andExpect(status().isUnauthorized());
 
@@ -491,8 +459,6 @@ class OAuth2SetupFlowIT {
 		assertThat(servicesJson.get("services").get(1).get("serviceId").asString()).isEqualTo("shop");
 		assertThat(servicesJson.get("services").get(2).get("serviceId").asString()).isEqualTo("shop2");
 
-		// 2. Seed an orphaned DB row (no longer configured) — must be omitted from GET
-		// /admin/oauth/status
 		io.github.agrosu.apilink.spi.TokenCipher.EncryptedPayload orphanEnc = tokenCipher.encrypt("v2",
 				"orphan-access".getBytes(StandardCharsets.UTF_8),
 				AesGcmKeyRingTokenCipher.accessTokenAad("default", "orphan_svc"));
@@ -500,8 +466,6 @@ class OAuth2SetupFlowIT {
 				"v2", orphanEnc.iv(), orphanEnc.ciphertext(), null, null, "Bearer", "read",
 				java.time.Instant.now().plusSeconds(3600), null, null, 0L, java.time.Instant.now()));
 
-		// Initially shop and shop2 are UNLINKED; static-header 'inventory' and
-		// 'orphan_svc' are omitted
 		MvcResult initialStatus = mockMvc
 			.perform(get("/admin/oauth/status").header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN)
 				.header("X-Correlation-Id", "it-oauth-status-1"))
@@ -519,8 +483,6 @@ class OAuth2SetupFlowIT {
 		assertThat(initialJson.get("services").get(1).get("serviceId").asString()).isEqualTo("shop2");
 		assertThat(initialJson.get("services").get(1).get("status").asString()).isEqualTo("UNLINKED");
 
-		// 3. Link shop via real browser OAuth flow -> ACTIVE with refresh token under
-		// active key v2
 		String launchPath = startFlow("shop");
 		MvcResult launch = mockMvc.perform(get(launchPath).with(req -> {
 			req.setRemoteAddr("10.0.4.1");
@@ -537,8 +499,6 @@ class OAuth2SetupFlowIT {
 				return req;
 			})).andExpect(status().isOk());
 
-		// Seed shop2 under old key v1 without refresh token -> needsKeyRotation=true,
-		// hasRefreshToken=false
 		io.github.agrosu.apilink.spi.TokenCipher.EncryptedPayload shop2Enc = tokenCipher.encrypt("v1",
 				"shop2-legacy-access".getBytes(StandardCharsets.UTF_8),
 				AesGcmKeyRingTokenCipher.accessTokenAad("default", "shop2"));
@@ -566,7 +526,6 @@ class OAuth2SetupFlowIT {
 		assertThat(shop2Status.get("needsKeyRotation").booleanValue()).isTrue();
 		assertThat(shop2Status.get("hasRefreshToken").booleanValue()).isFalse();
 
-		// 4. Start an additional pending flow for shop, then DELETE /admin/oauth/shop
 		startFlow("shop");
 		MvcResult firstDelete = mockMvc
 			.perform(delete("/admin/oauth/shop").header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN)
@@ -584,7 +543,6 @@ class OAuth2SetupFlowIT {
 		assertThat(firstDeleteJson.get("pendingFlowsDeleted").intValue()).isEqualTo(1);
 		assertThat(firstDeleteJson.get("upstreamRevoked").booleanValue()).isFalse();
 
-		// Repeat DELETE is idempotent
 		MvcResult repeatDelete = mockMvc
 			.perform(delete("/admin/oauth/shop").header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
 			.andExpect(status().isOk())
@@ -595,7 +553,6 @@ class OAuth2SetupFlowIT {
 		assertThat(repeatDeleteJson.get("pendingFlowsDeleted").intValue()).isZero();
 		assertThat(repeatDeleteJson.get("upstreamRevoked").booleanValue()).isFalse();
 
-		// Unknown service -> 404; static-header service -> 400
 		mockMvc.perform(delete("/admin/oauth/unknown-svc").header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
 			.andExpect(status().isNotFound())
 			.andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
@@ -603,8 +560,6 @@ class OAuth2SetupFlowIT {
 			.andExpect(status().isBadRequest())
 			.andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
 
-		// 5. Status shows shop is UNLINKED again, and MCP tool call fails closed with
-		// REAUTH_REQUIRED
 		MvcResult afterDeleteStatus = mockMvc
 			.perform(get("/admin/oauth/status").header(HttpHeaders.AUTHORIZATION, "Bearer " + ADMIN_TOKEN))
 			.andExpect(status().isOk())

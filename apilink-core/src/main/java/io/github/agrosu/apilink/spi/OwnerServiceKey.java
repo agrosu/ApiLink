@@ -2,10 +2,6 @@ package io.github.agrosu.apilink.spi;
 
 import java.util.Objects;
 
-/**
- * Composite ownership boundary key separating credentials and rate-limit buckets by owner
- * and configured service ID.
- */
 public record OwnerServiceKey(String ownerId, String serviceId) {
 
 	public static final String DEFAULT_OWNER_ID = "default";

@@ -24,13 +24,6 @@ import org.springframework.core.env.Profiles;
 import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
-/**
- * Configures two dedicated, SSRF-hardened Apache HttpClient 5 pools (OAuth 2.0 vs
- * OpenAPI) sharing the stateless {@link SsrfValidatingDnsResolver}, with redirects,
- * automatic retries, content decompression, and cookie management disabled, plus
- * per-service {@link RestClient} instances wired with {@link AllowedHostsInterceptor} and
- * explicit connect/read timeouts.
- */
 @Configuration(proxyBeanMethods = false)
 public class SharedHttpClientConfig {
 
@@ -203,10 +196,6 @@ public class SharedHttpClientConfig {
 		return environment.acceptsProfiles(Profiles.of("local")) && !environment.acceptsProfiles(Profiles.of("prod"));
 	}
 
-	/**
-	 * Immutable registry of per-service {@link RestClient} instances bound to the
-	 * dedicated OpenAPI and OAuth 2.0 HTTP pools.
-	 */
 	public record ServiceRestClients(Map<String, RestClient> openApiClients, Map<String, RestClient> oauthClients) {
 
 		public ServiceRestClients {

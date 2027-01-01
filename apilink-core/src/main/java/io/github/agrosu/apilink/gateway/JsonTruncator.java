@@ -11,13 +11,6 @@ import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 import tools.jackson.databind.node.StringNode;
 
-/**
- * Structural Jackson 3 {@link JsonNode} truncator executed strictly <em>before</em> PII
- * redaction. Targets {@code maxReturnBytes} with 10% headroom so redaction mask expansion
- * and wrapper metadata fit within the final cap. Non-truncatable single objects or
- * elements exceeding the cap fail closed with
- * {@link ApiLinkException.ErrorCode#RESPONSE_TOO_LARGE}.
- */
 @Component
 public class JsonTruncator {
 
@@ -61,21 +54,10 @@ public class JsonTruncator {
 				target.sourceField(), target.preservedFields());
 	}
 
-	/**
-	 * Re-checks a post-redaction node against the hard {@code maxReturnBytes} ceiling. If
-	 * redaction mask expansion pushed a truncated wrapper slightly over
-	 * {@code maxReturnBytes}, trims trailing elements from {@code data} until it fits or
-	 * fails closed with {@code RESPONSE_TOO_LARGE}.
-	 */
 	public String enforceFinalBudget(JsonNode node, boolean alreadyTruncated, int maxReturnBytes) {
 		return enforceFinalBudgetWithStatus(node, alreadyTruncated, maxReturnBytes).json();
 	}
 
-	/**
-	 * Same as {@link #enforceFinalBudget(JsonNode, boolean, int)}, returning both the
-	 * final JSON payload and whether truncation occurred (including newly triggered
-	 * post-redaction truncation).
-	 */
 	public FinalBudgetResult enforceFinalBudgetWithStatus(JsonNode node, boolean alreadyTruncated, int maxReturnBytes) {
 		String compact = objectMapper.writeValueAsString(node);
 		int byteLen = compact.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
@@ -135,57 +117,20 @@ public class JsonTruncator {
 	}
 
 	private ObjectNode extractBoundedScalarSiblings(ObjectNode rootObject, String excludedKey) {
-		ObjectNode preserved = objectMapper.createObjectNode();
-		int currentBytes = 2; // "{}"
-		for (Map.Entry<String, JsonNode> entry : rootObject.properties()) {
-			String key = entry.getKey();
-			if (key.equals(excludedKey)) {
-				continue;
-			}
-			JsonNode value = entry.getValue();
-			int commaBytes = preserved.isEmpty() ? 0 : 1;
-			int keyOverhead = serializedLength(StringNode.valueOf(key)) + 1 + commaBytes;
-			int remainingForValue = MAX_PRESERVED_FIELDS_BYTES - currentBytes - keyOverhead;
-			if (remainingForValue < 2) {
-				if (MAX_PRESERVED_FIELDS_BYTES - currentBytes < 6) {
-					break;
-				}
-				continue;
-			}
-
-			JsonNode candidate;
-			if (isEligiblePreservedScalar(value)) {
-				candidate = value;
-			}
-			else if (value instanceof ObjectNode nestedObj) {
-				candidate = extractBoundedNestedObject(nestedObj, 1, remainingForValue);
-				if (candidate == null) {
-					continue;
-				}
-			}
-			else {
-				continue;
-			}
-
-			int valueBytes = serializedLength(candidate);
-			if (valueBytes > remainingForValue) {
-				continue;
-			}
-			preserved.set(key, candidate);
-			currentBytes += keyOverhead + valueBytes;
-		}
-		return preserved.isEmpty() ? null : preserved;
+		return extractBoundedObject(rootObject, excludedKey, 0, MAX_PRESERVED_FIELDS_BYTES);
 	}
 
-	private ObjectNode extractBoundedNestedObject(ObjectNode source, int depth, int maxBytes) {
+	private ObjectNode extractBoundedObject(ObjectNode source, String excludedKey, int depth, int maxBytes) {
 		if (depth > MAX_PRESERVED_OBJECT_DEPTH || maxBytes < 2) {
 			return null;
 		}
 		ObjectNode out = objectMapper.createObjectNode();
-		int currentBytes = 2; // "{}"
+		int currentBytes = 2;
 		for (Map.Entry<String, JsonNode> entry : source.properties()) {
 			String key = entry.getKey();
-			JsonNode value = entry.getValue();
+			if (key.equals(excludedKey)) {
+				continue;
+			}
 			int commaBytes = out.isEmpty() ? 0 : 1;
 			int keyOverhead = serializedLength(StringNode.valueOf(key)) + 1 + commaBytes;
 			int remainingForValue = maxBytes - currentBytes - keyOverhead;
@@ -195,29 +140,27 @@ public class JsonTruncator {
 				}
 				continue;
 			}
-
-			JsonNode candidate;
-			if (isEligiblePreservedScalar(value)) {
-				candidate = value;
-			}
-			else if (depth < MAX_PRESERVED_OBJECT_DEPTH && value instanceof ObjectNode childObj) {
-				candidate = extractBoundedNestedObject(childObj, depth + 1, remainingForValue);
-				if (candidate == null) {
-					continue;
-				}
-			}
-			else {
+			JsonNode candidate = extractPreservedValue(entry.getValue(), depth, remainingForValue);
+			if (candidate == null) {
 				continue;
 			}
-
 			int valueBytes = serializedLength(candidate);
-			if (valueBytes > remainingForValue) {
-				continue;
+			if (valueBytes <= remainingForValue) {
+				out.set(key, candidate);
+				currentBytes += keyOverhead + valueBytes;
 			}
-			out.set(key, candidate);
-			currentBytes += keyOverhead + valueBytes;
 		}
 		return out.isEmpty() ? null : out;
+	}
+
+	private JsonNode extractPreservedValue(JsonNode value, int depth, int maxBytes) {
+		if (isEligiblePreservedScalar(value)) {
+			return value;
+		}
+		if (depth < MAX_PRESERVED_OBJECT_DEPTH && value instanceof ObjectNode childObj) {
+			return extractBoundedObject(childObj, null, depth + 1, maxBytes);
+		}
+		return null;
 	}
 
 	private static boolean isEligiblePreservedScalar(JsonNode value) {

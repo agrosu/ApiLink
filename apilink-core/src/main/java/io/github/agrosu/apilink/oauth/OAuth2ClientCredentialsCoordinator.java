@@ -5,7 +5,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.OptionalLong;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -19,23 +18,9 @@ import io.github.agrosu.apilink.spi.CredentialProvider;
 import io.github.agrosu.apilink.spi.OwnerServiceKey;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
-import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Service;
 
-/**
- * Always-on, zero-database OAuth 2.0 Client Credentials (RFC 6749 §4.4) token
- * coordinator:
- * <ul>
- * <li>Lock-free hot reads from a bounded Caffeine cache ({@value #MAX_CACHE_ENTRIES}
- * entries).</li>
- * <li>Fixed {@value #LOCK_STRIPE_COUNT}-stripe {@link ReentrantLock}
- * ({@code tryLock(10s)}) for single-flight token acquisition per {@code serviceId}.</li>
- * <li>Monotonic token-epoch versioning with a 30-second cooldown on {@code 401}
- * force-refreshes.</li>
- * <li>Stale-token eviction and non-retryable failure on permanent RFC 6749 §5.2 client
- * config errors.</li>
- * </ul>
- */
-@Component
+@Service
 public class OAuth2ClientCredentialsCoordinator {
 
 	public static final long LOCK_TIMEOUT_SECONDS = 10L;
@@ -56,11 +41,11 @@ public class OAuth2ClientCredentialsCoordinator {
 
 	private final Clock clock;
 
-	private final ReentrantLock[] lockStripes;
+	private final StripedKeyLocks<String> lockStripes;
 
 	private final Cache<String, CachedClientToken> tokenCache;
 
-	private final Cache<String, ForceRefreshEpoch> forceRefreshEpochs;
+	private final ForceRefreshCooldownCache<String> forceRefreshCooldown;
 
 	private final AtomicLong epochGenerator = new AtomicLong(0L);
 
@@ -76,11 +61,7 @@ public class OAuth2ClientCredentialsCoordinator {
 		this.tokenClient = Objects.requireNonNull(tokenClient, "tokenClient must not be null");
 		this.auditLogger = Objects.requireNonNull(auditLogger, "auditLogger must not be null");
 		this.clock = Objects.requireNonNull(clock, "clock must not be null");
-
-		this.lockStripes = new ReentrantLock[LOCK_STRIPE_COUNT];
-		for (int i = 0; i < LOCK_STRIPE_COUNT; i++) {
-			this.lockStripes[i] = new ReentrantLock();
-		}
+		this.lockStripes = new StripedKeyLocks<>(LOCK_STRIPE_COUNT);
 
 		Instant baseInstant = clock.instant();
 		Ticker ticker = () -> Duration.between(baseInstant, clock.instant()).toNanos();
@@ -89,11 +70,7 @@ public class OAuth2ClientCredentialsCoordinator {
 			.maximumSize(MAX_CACHE_ENTRIES)
 			.expireAfterAccess(CACHE_EXPIRE_AFTER_ACCESS)
 			.build();
-		this.forceRefreshEpochs = Caffeine.newBuilder()
-			.ticker(ticker)
-			.maximumSize(MAX_CACHE_ENTRIES)
-			.expireAfterWrite(FORCE_REFRESH_COOLDOWN.multipliedBy(2))
-			.build();
+		this.forceRefreshCooldown = new ForceRefreshCooldownCache<>(MAX_CACHE_ENTRIES, FORCE_REFRESH_COOLDOWN, ticker);
 	}
 
 	public CredentialProvider.ResolvedCredential resolve(OwnerServiceKey key) {
@@ -115,15 +92,12 @@ public class OAuth2ClientCredentialsCoordinator {
 		String serviceId = key.serviceId();
 		int refreshSkewSeconds = refreshSkewSeconds(serviceId);
 
-		ForceRefreshEpoch lastEpoch = forceRefreshEpochs.getIfPresent(serviceId);
-		if (lastEpoch != null && lastEpoch.version() == expectedVersion
-				&& Duration.between(lastEpoch.timestamp(), clock.instant()).compareTo(FORCE_REFRESH_COOLDOWN) < 0) {
+		if (forceRefreshCooldown.isInCooldown(serviceId, expectedVersion, clock.instant())) {
 			CachedClientToken current = tokenCache.getIfPresent(serviceId);
 			if (current != null && current.version() != expectedVersion) {
 				return toCredential(current);
 			}
-			throw ApiLinkException.upstreamError(
-					"OAuth client-credentials force-refresh is in cooldown for service '" + serviceId + "'", false);
+			throw cooldownException(serviceId);
 		}
 
 		return fetchSingleFlight(key, true, expectedVersion, refreshSkewSeconds);
@@ -132,10 +106,71 @@ public class OAuth2ClientCredentialsCoordinator {
 	private CredentialProvider.ResolvedCredential fetchSingleFlight(OwnerServiceKey key, boolean forceRefresh,
 			long expectedVersion, int refreshSkewSeconds) {
 		String serviceId = key.serviceId();
-		ReentrantLock lock = lockFor(serviceId);
+		ReentrantLock lock = lockStripes.lockFor(serviceId);
+		acquireStripeLock(lock);
+		try {
+			return fetchUnderLock(key, forceRefresh, expectedVersion, refreshSkewSeconds);
+		}
+		finally {
+			lock.unlock();
+		}
+	}
+
+	private CredentialProvider.ResolvedCredential fetchUnderLock(OwnerServiceKey key, boolean forceRefresh,
+			long expectedVersion, int refreshSkewSeconds) {
+		String serviceId = key.serviceId();
+		CachedClientToken current = tokenCache.getIfPresent(serviceId);
+		if (isReusableUnderLock(current, forceRefresh, expectedVersion, refreshSkewSeconds)) {
+			return toCredential(current);
+		}
+		if (forceRefresh && forceRefreshCooldown.isInCooldown(serviceId, expectedVersion, clock.instant())) {
+			throw cooldownException(serviceId);
+		}
+
+		OAuth2TokenClient.TokenResponse response = requestTokenOrTranslateError(key);
+		long newVersion = epochGenerator.incrementAndGet();
+		CachedClientToken fresh = new CachedClientToken(response.accessToken(), response.tokenType(),
+				response.accessTokenExpiresAt(), newVersion);
+		tokenCache.put(serviceId, fresh);
+		if (forceRefresh) {
+			forceRefreshCooldown.record(serviceId, newVersion, clock.instant());
+		}
+		return toCredential(fresh);
+	}
+
+	private boolean isReusableUnderLock(CachedClientToken current, boolean forceRefresh, long expectedVersion,
+			int refreshSkewSeconds) {
+		if (current == null || !isFreshBeyondSkew(current, refreshSkewSeconds)) {
+			return false;
+		}
+		return !forceRefresh || current.version() != expectedVersion;
+	}
+
+	private OAuth2TokenClient.TokenResponse requestTokenOrTranslateError(OwnerServiceKey key) {
+		String serviceId = key.serviceId();
+		try {
+			return tokenClient.requestClientCredentialsToken(serviceId);
+		}
+		catch (OAuth2TokenClient.TokenExchangeException ex) {
+			auditLogger.logOAuthRefreshFailed(key.ownerId(), serviceId, ex.errorCode(), false);
+			if (ex.isRateLimited()) {
+				throw ApiLinkException.rateLimited("Upstream OAuth token endpoint rate-limited",
+						ex.retryAfterSeconds());
+			}
+			if (ex.isPermanentReauthRequired() || ex.isPermanentClientConfigError()) {
+				tokenCache.invalidate(serviceId);
+				throw ApiLinkException
+					.upstreamError("OAuth client-credentials authentication rejected (" + ex.errorCode() + ")", false);
+			}
+			throw ApiLinkException
+				.upstreamError("Upstream OAuth client-credentials token request failed (" + ex.errorCode() + ")", true);
+		}
+	}
+
+	private static void acquireStripeLock(ReentrantLock lock) {
 		boolean locked;
 		try {
-			locked = lock.tryLock(LOCK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+			locked = lock.tryLock(LOCK_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
 		}
 		catch (InterruptedException ex) {
 			Thread.currentThread().interrupt();
@@ -144,60 +179,11 @@ public class OAuth2ClientCredentialsCoordinator {
 		if (!locked) {
 			throw ApiLinkException.rateLimited("OAuth client-credentials refresh busy; retry shortly", 5L);
 		}
+	}
 
-		try {
-			CachedClientToken current = tokenCache.getIfPresent(serviceId);
-			if (!forceRefresh && current != null && isFreshBeyondSkew(current, refreshSkewSeconds)) {
-				return toCredential(current);
-			}
-			if (forceRefresh && current != null && current.version() != expectedVersion
-					&& isFreshBeyondSkew(current, refreshSkewSeconds)) {
-				return toCredential(current);
-			}
-			if (forceRefresh) {
-				ForceRefreshEpoch lastEpoch = forceRefreshEpochs.getIfPresent(serviceId);
-				if (lastEpoch != null && lastEpoch.version() == expectedVersion
-						&& Duration.between(lastEpoch.timestamp(), clock.instant())
-							.compareTo(FORCE_REFRESH_COOLDOWN) < 0) {
-					throw ApiLinkException.upstreamError(
-							"OAuth client-credentials force-refresh is in cooldown for service '" + serviceId + "'",
-							false);
-				}
-			}
-
-			OAuth2TokenClient.TokenResponse response;
-			try {
-				response = tokenClient.requestClientCredentialsToken(serviceId);
-			}
-			catch (OAuth2TokenClient.TokenExchangeException ex) {
-				if (ex.isRateLimited()) {
-					auditLogger.logOAuthRefreshFailed(key.ownerId(), serviceId, ex.errorCode(), false);
-					throw ApiLinkException.rateLimited("Upstream OAuth token endpoint rate-limited",
-							ex.retryAfterSeconds());
-				}
-				if (ex.isPermanentReauthRequired() || ex.isPermanentClientConfigError()) {
-					tokenCache.invalidate(serviceId);
-					auditLogger.logOAuthRefreshFailed(key.ownerId(), serviceId, ex.errorCode(), false);
-					throw ApiLinkException.upstreamError(
-							"OAuth client-credentials authentication rejected (" + ex.errorCode() + ")", false);
-				}
-				auditLogger.logOAuthRefreshFailed(key.ownerId(), serviceId, ex.errorCode(), false);
-				throw ApiLinkException.upstreamError(
-						"Upstream OAuth client-credentials token request failed (" + ex.errorCode() + ")", true);
-			}
-
-			long newVersion = epochGenerator.incrementAndGet();
-			CachedClientToken fresh = new CachedClientToken(response.accessToken(), response.tokenType(),
-					response.accessTokenExpiresAt(), newVersion);
-			tokenCache.put(serviceId, fresh);
-			if (forceRefresh) {
-				forceRefreshEpochs.put(serviceId, new ForceRefreshEpoch(newVersion, clock.instant()));
-			}
-			return toCredential(fresh);
-		}
-		finally {
-			lock.unlock();
-		}
+	private static ApiLinkException cooldownException(String serviceId) {
+		return ApiLinkException.upstreamError(
+				"OAuth client-credentials force-refresh is in cooldown for service '" + serviceId + "'", false);
 	}
 
 	private boolean isFreshBeyondSkew(CachedClientToken token, int refreshSkewSeconds) {
@@ -219,9 +205,7 @@ public class OAuth2ClientCredentialsCoordinator {
 	}
 
 	ReentrantLock lockFor(String serviceId) {
-		int h = serviceId.hashCode();
-		int spread = h ^ (h >>> 16);
-		return lockStripes[spread & (LOCK_STRIPE_COUNT - 1)];
+		return lockStripes.lockFor(serviceId);
 	}
 
 	CachedClientToken cachedTokenForTest(String serviceId) {
@@ -235,9 +219,6 @@ public class OAuth2ClientCredentialsCoordinator {
 			return "CachedClientToken[accessToken=[REDACTED], tokenType=" + tokenType + ", expiresAt=" + expiresAt
 					+ ", version=" + version + "]";
 		}
-	}
-
-	private record ForceRefreshEpoch(long version, Instant timestamp) {
 	}
 
 }

@@ -67,7 +67,6 @@ class ValidateOnlyModeTest {
 			.contains("shop__listOrders")
 			.contains("shop__getOrder")
 			.contains("shop__createOrderNote")
-			// Must be free of ECS startup logs, secrets, and raw filesystem paths
 			.doesNotContain("\"@timestamp\"")
 			.doesNotContain("local-shop-secret")
 			.doesNotContain("local-mcp-token")
@@ -97,10 +96,7 @@ class ValidateOnlyModeTest {
 		ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
 
 		int exitCode = ValidateOnlyRunner.run(new String[] { "--spring.profiles.active=local",
-				"--apilink.validate-only=true",
-				// Corrupt shop's SHA-256
-				"--apilink.services.shop.spec-sha256=" + "0".repeat(64),
-				// Add a second broken service with a dangling operation selector
+				"--apilink.validate-only=true", "--apilink.services.shop.spec-sha256=" + "0".repeat(64),
 				"--apilink.services.billing.spec-path=classpath:specs/local-mock-commerce-oas30.yaml",
 				"--apilink.services.billing.spec-sha256=e1aaf788e85cc2f8d6ff5dc9e4441338c07ff3b7c5ab96a097e40bf397b723f8",
 				"--apilink.services.billing.base-url=http://127.0.0.1:18089",

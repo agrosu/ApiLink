@@ -27,11 +27,6 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import tools.jackson.databind.ObjectMapper;
 
-/**
- * Registers the stateless MCP WebMVC transport context extractor and dynamically compiled
- * {@link McpStatelessServerFeatures.SyncToolSpecification} definitions backed by
- * {@link ToolInvocationPipeline}.
- */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnClass(name = "org.springframework.ai.mcp.server.webmvc.transport.WebMvcStatelessServerTransport")
 public class McpToolRegistrationConfig {
@@ -56,20 +51,11 @@ public class McpToolRegistrationConfig {
 		});
 	}
 
-	/**
-	 * Delegates JSON Schema validation to {@link ToolInvocationPipeline} so schema
-	 * violations emit structured {@code TOOL_DENIED} audit events and standardized
-	 * {@code INVALID_ARGUMENTS} JSON payloads instead of SDK plain-text errors.
-	 */
 	@Bean
 	public McpServerCustomizer<McpServer.StatelessSyncSpecification> mcpStatelessSyncServerCustomizer() {
 		return spec -> spec.validateToolInputs(false).capabilities(HANDSHAKE_CAPABILITIES);
 	}
 
-	/**
-	 * Capabilities advertised in the {@code initialize} handshake (overrides
-	 * auto-configured defaults).
-	 */
 	protected static final McpSchema.ServerCapabilities HANDSHAKE_CAPABILITIES = McpSchema.ServerCapabilities.builder()
 		.completions()
 		.prompts(false)
@@ -94,12 +80,6 @@ public class McpToolRegistrationConfig {
 		return List.copyOf(specs);
 	}
 
-	/**
-	 * Builds the per-request {@link ExecutionContext} passed into
-	 * {@link ToolInvocationPipeline}. Enterprise subclasses may override this method to
-	 * propagate authenticated tenant {@code ownerId} and {@code actorId} values from
-	 * {@code transportContext} or request context.
-	 */
 	protected ExecutionContext resolveExecutionContext(McpTransportContext transportContext,
 			McpSchema.CallToolRequest request) {
 		String correlationId = contextString(transportContext, CTX_CORRELATION_ID);

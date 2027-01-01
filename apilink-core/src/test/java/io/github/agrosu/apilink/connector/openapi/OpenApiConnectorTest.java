@@ -495,8 +495,6 @@ class OpenApiConnectorTest {
 				Map.of("catalog__listPosts", listPostsOp, "catalog__patchPost", patchPostOp), clients,
 				new BoundedStreamReader(), new ObjectMapper(), FIXED_CLOCK);
 
-		// 1. explode: false joins individually RFC-3986-encoded elements with literal ','
-		// (NOT %2C); empty list omitted
 		ToolCall queryCall = call("catalog__listPosts",
 				Map.of("query",
 						new java.util.LinkedHashMap<>(Map.of("post.fields", List.of("created_at", "author id", "a,b"),
@@ -507,22 +505,16 @@ class OpenApiConnectorTest {
 			.contains("tags=news&tags=tech")
 			.doesNotContain("empty=");
 
-		// 2. Default headers: Accept deduplicated (custom replaces built-in), built-in
-		// User-Agent sent, custom version sent
 		assertThat(lastAcceptHeaders.get()).containsExactly("application/vnd.custom+json");
 		assertThat(lastUserAgentHeaders.get()).containsExactly("ApiLink/0.5");
 		assertThat(lastApiVersionHeader.get()).isEqualTo("2026-12-01");
 
-		// 3. Runtime caller attempting to override configured service default header
-		// fails closed
 		ToolCall overrideAttempt = call("catalog__listPosts", Map.of("headers", Map.of("x-api-version", "1999-01-01")));
 		assertThatThrownBy(() -> customConnector.validateCallInputs(overrideAttempt))
 			.isInstanceOf(ApiLinkException.class)
 			.satisfies(ex -> assertThat(((ApiLinkException) ex).errorCode())
 				.isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
 
-		// 4. Resolved URI exceeding 8192 bytes fails closed with INVALID_ARGUMENTS before
-		// HTTP
 		int countBefore = requestCount.get();
 		ToolCall hugeUriCall = call("catalog__listPosts",
 				Map.of("query", Map.of("q", "a".repeat(OpenApiConnector.MAX_TARGET_URI_BYTES))));
@@ -532,7 +524,6 @@ class OpenApiConnectorTest {
 				.isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
 		assertThat(requestCount.get()).isEqualTo(countBefore);
 
-		// 5. application/merge-patch+json serialized as JSON with declared Content-Type
 		ToolCall patchCall = call("catalog__patchPost", Map.of("body", Map.of("title", "Updated")));
 		ToolExecutionOutput patchOut = customConnector.execute(patchCall, STATIC_CREDENTIAL);
 		assertThat(patchOut.statusCode()).isEqualTo(200);
@@ -548,8 +539,6 @@ class OpenApiConnectorTest {
 		OpenApiCatalogLoader loader = new OpenApiCatalogLoader(buildProperties(validBase), new DefaultResourceLoader());
 		Map<String, OpenApiOperationSpec> catalog = loader.loadAll();
 
-		// 1. Base URL with query or fragment fails closed with
-		// ApiLinkException(INVALID_ARGUMENTS)
 		for (String badBase : List.of(validBase + "?tenant=1", validBase + "#frag", "http://bad host")) {
 			OpenApiConnector badConnector = new OpenApiConnector(buildProperties(badBase), catalog, clients,
 					new BoundedStreamReader(), new ObjectMapper(), FIXED_CLOCK);
@@ -560,15 +549,12 @@ class OpenApiConnectorTest {
 					.isEqualTo(ApiLinkException.ErrorCode.INVALID_ARGUMENTS));
 		}
 
-		// 2. Leading/trailing whitespace in base-url is trimmed cleanly
 		OpenApiConnector paddedBaseConnector = new OpenApiConnector(buildProperties("  " + validBase + "  "), catalog,
 				clients, new BoundedStreamReader(), new ObjectMapper(), FIXED_CLOCK);
 		ToolCall validCall = call("catalog__getCategory",
 				Map.of("path", Map.of("categoryId", "cat-1"), "query", Map.of("includeArchived", false)));
 		assertThat(paddedBaseConnector.execute(validCall, STATIC_CREDENTIAL).statusCode()).isEqualTo(200);
 
-		// 3. Unencoded whitespace in pathTemplate wraps URI.create failure as
-		// ApiLinkException(INVALID_ARGUMENTS)
 		OpenApiOperationSpec badPathOp = new OpenApiOperationSpec("catalog__badTemplate", "catalog", "Bad", "GET",
 				"/bad path/{id}", io.github.agrosu.apilink.spi.ActionType.READ, List.of(), null, false, Map.of());
 		OpenApiConnector badPathConnector = new OpenApiConnector(buildProperties(validBase),

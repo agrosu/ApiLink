@@ -26,11 +26,6 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.filter.OncePerRequestFilter;
 
-/**
- * Enforces per-client-IP rate limiting on public browser OAuth endpoints
- * ({@code /oauth/launch/*} and {@code /oauth/*\/callback}) using a bounded Caffeine cache
- * ({@code maxEntries = 10_000}, 5-minute idle expiration) of Bucket4j token buckets.
- */
 public final class OAuthEndpointRateLimitFilter extends OncePerRequestFilter {
 
 	public static final int FILTER_ORDER = Ordered.HIGHEST_PRECEDENCE + 10;
@@ -126,7 +121,6 @@ public final class OAuthEndpointRateLimitFilter extends OncePerRequestFilter {
 		if (uri.startsWith("/oauth/launch/") && uri.length() > "/oauth/launch/".length()) {
 			return true;
 		}
-		// Match /oauth/<serviceId>/callback
 		if (uri.endsWith("/callback")) {
 			String middle = uri.substring("/oauth/".length(), uri.length() - "/callback".length());
 			return !middle.isEmpty() && !middle.contains("/");

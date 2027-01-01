@@ -10,10 +10,6 @@ import org.springframework.boot.context.properties.bind.ConstructorBinding;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 import org.springframework.validation.annotation.Validated;
 
-/**
- * Strict, immutable declarative configuration model for ApiLink ({@code apilink.*}).
- * Unknown properties fail startup closed ({@code ignoreUnknownFields = false}).
- */
 @Validated
 @ConfigurationProperties(prefix = "apilink", ignoreUnknownFields = false)
 public record ApiLinkProperties(@DefaultValue("1") Integer schemaVersion, @DefaultValue("false") Boolean validateOnly,
@@ -92,7 +88,6 @@ public record ApiLinkProperties(@DefaultValue("1") Integer schemaVersion, @Defau
 		}
 	}
 
-	/** Global switch for the in-process OAuth background token refresher (default on). */
 	public record BackgroundRefreshProperties(@DefaultValue("true") Boolean enabled) {
 
 		public BackgroundRefreshProperties {
@@ -314,7 +309,6 @@ public record ApiLinkProperties(@DefaultValue("1") Integer schemaVersion, @Defau
 			return keepAliveIntervalHours == null ? DEFAULT_KEEP_ALIVE_INTERVAL_HOURS : keepAliveIntervalHours;
 		}
 
-		/** Per-service opt-out; inherits the global switch when unset. */
 		public boolean effectiveBackgroundRefreshEnabled(boolean globalEnabled) {
 			return backgroundRefreshEnabled == null ? globalEnabled : backgroundRefreshEnabled;
 		}

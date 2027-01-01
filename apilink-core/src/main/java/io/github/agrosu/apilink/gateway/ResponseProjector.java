@@ -16,13 +16,6 @@ import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.JsonNodeFactory;
 import tools.jackson.databind.node.ObjectNode;
 
-/**
- * Linear-time declarative response field projector executing on parsed {@code 2xx}
- * {@link JsonNode} payloads strictly <em>before</em> {@link JsonTruncator} and
- * {@link PiiRedactor}. Always constructs a fresh tree without mutating the input node and
- * fails closed with {@link ApiLinkException.ErrorCode#REDACTION_FAILED} on depth breaches
- * or unexpected errors.
- */
 @Component
 public class ResponseProjector {
 
@@ -175,7 +168,6 @@ public class ResponseProjector {
 			}
 			return projectIncludeArray(arrayNode, trie.arrayChild(), 0);
 		}
-		// Non-null root primitive under include-fields yields {}
 		return JsonNodeFactory.instance.objectNode();
 	}
 
@@ -205,7 +197,6 @@ public class ResponseProjector {
 			else if (val instanceof ArrayNode nestedArr && childTrie.arrayChild() != null) {
 				out.set(key, projectIncludeArray(nestedArr, childTrie.arrayChild(), depth + 1));
 			}
-			// Type mismatches safely skip the non-matching branch
 		}
 		return out;
 	}
@@ -218,13 +209,11 @@ public class ResponseProjector {
 				out.add(deepCloneBounded(elem, depth + 1));
 			}
 			else if (elem instanceof ObjectNode objElem) {
-				// Always emit an object (even {}) to preserve array cardinality
 				out.add(projectIncludeObject(objElem, elemTrie, depth + 1));
 			}
 			else if (elem instanceof ArrayNode arrElem && elemTrie.arrayChild() != null) {
 				out.add(projectIncludeArray(arrElem, elemTrie.arrayChild(), depth + 1));
 			}
-			// Non-matching element types are safely skipped
 		}
 		return out;
 	}

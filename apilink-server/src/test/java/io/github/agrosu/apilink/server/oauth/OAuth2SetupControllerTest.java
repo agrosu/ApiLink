@@ -53,7 +53,7 @@ class OAuth2SetupControllerTest {
 	private static final String KEY_V2 = Base64.getEncoder()
 		.encodeToString("fedcba9876543210fedcba9876543210".getBytes(StandardCharsets.UTF_8));
 
-	private JdbcTokenVault tokenVault;
+	private TokenVault tokenVault;
 
 	private OAuth2TokenClient tokenClient;
 
@@ -67,7 +67,7 @@ class OAuth2SetupControllerTest {
 
 	@BeforeEach
 	void setUp() {
-		tokenVault = mock(JdbcTokenVault.class);
+		tokenVault = mock(TokenVault.class);
 		tokenClient = mock(OAuth2TokenClient.class);
 		ApiLinkProperties props = testProperties();
 		tokenCipher = new AesGcmKeyRingTokenCipher(props);
@@ -99,8 +99,6 @@ class OAuth2SetupControllerTest {
 
 	@Test
 	void errorCallbackDeletesPendingFlowOnlyWhenMatchingBindingCookieIsPresent() {
-		// Without binding cookie -> does not delete pending flow and does not clear
-		// cookie
 		MockHttpServletRequest noCookieReq = new MockHttpServletRequest("GET", "/oauth/shop/callback");
 		ResponseEntity<String> noCookieRes = controller.handleOAuthCallback("shop", null, "state-123", "access_denied",
 				noCookieReq);
@@ -109,8 +107,6 @@ class OAuth2SetupControllerTest {
 		assertThat(noCookieRes.getHeaders().getFirst(HttpHeaders.SET_COOKIE)).isNull();
 		verify(tokenVault, never()).deletePendingStateIfPresent(anyString(), anyString(), anyString());
 
-		// With binding cookie -> passes browser binding hash to
-		// deletePendingStateIfPresent and clears cookie when deleted
 		when(tokenVault.deletePendingStateIfPresent(OAuth2SetupController.sha256Hex("state-123"), "shop",
 				OAuth2SetupController.sha256Hex("nonce-abc")))
 			.thenReturn(true);
@@ -140,8 +136,6 @@ class OAuth2SetupControllerTest {
 		when(tokenVault.findToken(new OwnerServiceKey("owner-1", "shop"))).thenReturn(Optional.of(row1Rotated));
 		when(tokenVault.findToken(new OwnerServiceKey("owner-2", "shop"))).thenReturn(Optional.of(row2Skipped));
 		when(tokenVault.findToken(new OwnerServiceKey("owner-3", "shop"))).thenReturn(Optional.of(row3Failed));
-		// Simulates a concurrent refresh completing on this instance before rotation
-		// acquired the stripe lock
 		when(tokenVault.findToken(new OwnerServiceKey("owner-4", "shop"))).thenReturn(Optional.of(row4AlreadyActive));
 
 		when(tokenVault.reencryptToken(any(), eq(0L), eq("v1"))).thenReturn(true);
@@ -163,10 +157,8 @@ class OAuth2SetupControllerTest {
 		verify(tokenVault).reencryptToken(savedCaptor.capture(), eq(0L), eq("v1"));
 		OAuthTokenRecord saved = savedCaptor.getValue();
 		assertThat(saved.keyId()).isEqualTo("v2");
-		// Semantic token version must remain unchanged during key-only rotation
 		assertThat(saved.version()).isEqualTo(0L);
 
-		// Verify re-encrypted payload decrypts cleanly with a v2-only cipher
 		AesGcmKeyRingTokenCipher v2Only = new AesGcmKeyRingTokenCipher(Map.of("v2", KEY_V2));
 		assertThat(new String(v2Only.decrypt(saved.keyId(), saved.accessTokenIv(), saved.accessTokenCt(),
 				AesGcmKeyRingTokenCipher.accessTokenAad("owner-1", "shop")), StandardCharsets.UTF_8))
@@ -175,7 +167,6 @@ class OAuth2SetupControllerTest {
 				AesGcmKeyRingTokenCipher.refreshTokenAad("owner-1", "shop")), StandardCharsets.UTF_8))
 			.isEqualTo("refresh-1");
 
-		// Failed row and already-active row must never attempt DB write
 		verify(tokenVault, never()).reencryptToken(
 				org.mockito.ArgumentMatchers
 					.argThat(r -> r != null && ("owner-3".equals(r.ownerId()) || "owner-4".equals(r.ownerId()))),
@@ -271,8 +262,6 @@ class OAuth2SetupControllerTest {
 		assertThat(body.activeKeyId()).isEqualTo("v2");
 		assertThat(body.services()).hasSize(2);
 
-		// Alphabetical order: crm (UNLINKED), shop (ACTIVE, needsKeyRotation=true);
-		// static_svc & m2m_svc & orphan omitted
 		OAuth2SetupController.OAuthServiceStatus crm = body.services().get(0);
 		assertThat(crm.serviceId()).isEqualTo("crm");
 		assertThat(crm.status()).isEqualTo("UNLINKED");
@@ -304,25 +293,21 @@ class OAuth2SetupControllerTest {
 		MockHttpServletRequest req = new MockHttpServletRequest("DELETE", "/admin/oauth/shop");
 		req.addHeader("X-Correlation-Id", "corr-unlink-1");
 
-		// 404 unknown service
 		ResponseEntity<Map<String, Object>> unknown = multiController.unlinkOAuthService("nonexistent", req);
 		assertThat(unknown.getStatusCode().value()).isEqualTo(404);
 		assertThat(unknown.getHeaders().getFirst(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
 		assertThat(unknown.getHeaders().getFirst("Referrer-Policy")).isEqualTo("no-referrer");
 
-		// 400 static-header service
 		ResponseEntity<Map<String, Object>> staticSvc = multiController.unlinkOAuthService("static_svc", req);
 		assertThat(staticSvc.getStatusCode().value()).isEqualTo(400);
 		assertThat(staticSvc.getHeaders().getFirst(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
 
-		// 400 oauth2-client-credentials service
 		ResponseEntity<Map<String, Object>> m2mSvc = multiController.unlinkOAuthService("m2m_svc", req);
 		assertThat(m2mSvc.getStatusCode().value()).isEqualTo(400);
 
-		// 200 first unlink removes token + pending flow
 		OwnerServiceKey shopKey = OwnerServiceKey.forDefaultOwner("shop");
-		when(tokenVault.deleteTokenAndPendingFlows(shopKey)).thenReturn(new JdbcTokenVault.DeleteResult(1, 2))
-			.thenReturn(new JdbcTokenVault.DeleteResult(0, 0));
+		when(tokenVault.deleteTokenAndPendingFlows(shopKey)).thenReturn(new TokenVault.DeleteResult(1, 2))
+			.thenReturn(new TokenVault.DeleteResult(0, 0));
 
 		ResponseEntity<Map<String, Object>> first = multiController.unlinkOAuthService("shop", req);
 		assertThat(first.getStatusCode().value()).isEqualTo(200);
@@ -336,7 +321,6 @@ class OAuth2SetupControllerTest {
 			.containsEntry("pendingFlowsDeleted", 2)
 			.containsEntry("upstreamRevoked", false);
 
-		// 200 repeat unlink is idempotent
 		ResponseEntity<Map<String, Object>> second = multiController.unlinkOAuthService("shop", req);
 		assertThat(second.getStatusCode().value()).isEqualTo(200);
 		assertThat(second.getBody()).containsEntry("unlinked", false)
@@ -352,7 +336,6 @@ class OAuth2SetupControllerTest {
 		OAuth2SetupController busyController = new OAuth2SetupController(testProperties(), tokenVault, tokenCipher,
 				tokenClient, busyCoordinator, auditLogger, true, new SecureRandom(), FIXED_CLOCK);
 
-		// DELETE returns 503 + Retry-After: 5
 		MockHttpServletRequest deleteReq = new MockHttpServletRequest("DELETE", "/admin/oauth/shop");
 		ResponseEntity<Map<String, Object>> deleteRes = busyController.unlinkOAuthService("shop", deleteReq);
 		assertThat(deleteRes.getStatusCode().value()).isEqualTo(503);
@@ -361,7 +344,6 @@ class OAuth2SetupControllerTest {
 		assertThat(deleteRes.getHeaders().getFirst("Referrer-Policy")).isEqualTo("no-referrer");
 		verify(tokenVault, never()).deleteTokenAndPendingFlows(any());
 
-		// Callback returns 503 + clears binding cookie when upsert lock is busy
 		PendingFlowRecord consumed = new PendingFlowRecord(OAuth2SetupController.sha256Hex("state-busy"),
 				OAuth2SetupController.sha256Hex("ticket-busy"), "default", "shop", "v2", null, null,
 				OAuth2SetupController.sha256Hex("nonce-busy"), NOW, NOW.plusSeconds(300), NOW);

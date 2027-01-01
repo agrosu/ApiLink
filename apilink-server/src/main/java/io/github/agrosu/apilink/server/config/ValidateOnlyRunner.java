@@ -28,14 +28,6 @@ import org.springframework.context.annotation.Configuration;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
-/**
- * Bootless dry-run validation runner triggered by {@code --apilink.validate-only=true},
- * {@code -Dapilink.validate-only=true}, or {@code APILINK_VALIDATE_ONLY=true}. Boots a
- * minimal {@link WebApplicationType#NONE} context with zero WebMVC, Security, MCP, JDBC,
- * Flyway, or local mock server beans, aggregates validation errors across all configured
- * services, and prints a clean secret-free summary to {@code stdout} (exit {@code 0}) or
- * collected violations to {@code stderr} (exit {@code 1}).
- */
 public final class ValidateOnlyRunner {
 
 	private static final String CLI_PREFIX = "--apilink.validate-only=";
@@ -57,21 +49,9 @@ public final class ValidateOnlyRunner {
 
 	static boolean isValidateOnlyRequested(String[] args, Function<String, String> systemPropertyLookup,
 			Function<String, String> envLookup) {
-		if (args != null) {
-			for (String arg : args) {
-				if (arg == null) {
-					continue;
-				}
-				if (arg.startsWith(CLI_PREFIX)) {
-					return isTruthy(arg.substring(CLI_PREFIX.length()));
-				}
-				if (arg.startsWith(CLI_CAMEL_PREFIX)) {
-					return isTruthy(arg.substring(CLI_CAMEL_PREFIX.length()));
-				}
-				if ("--apilink.validate-only".equals(arg) || "--apilink.validateOnly".equals(arg)) {
-					return true;
-				}
-			}
+		Boolean fromCli = checkCliArgs(args);
+		if (fromCli != null) {
+			return fromCli;
 		}
 		String sysProp = systemPropertyLookup.apply(SYS_PROP_KEY);
 		if (sysProp != null && !sysProp.isBlank()) {
@@ -83,6 +63,27 @@ public final class ValidateOnlyRunner {
 		}
 		String envVal = envLookup.apply(ENV_KEY);
 		return envVal != null && isTruthy(envVal);
+	}
+
+	private static Boolean checkCliArgs(String[] args) {
+		if (args == null) {
+			return null;
+		}
+		for (String arg : args) {
+			if (arg == null) {
+				continue;
+			}
+			if (arg.startsWith(CLI_PREFIX)) {
+				return isTruthy(arg.substring(CLI_PREFIX.length()));
+			}
+			if (arg.startsWith(CLI_CAMEL_PREFIX)) {
+				return isTruthy(arg.substring(CLI_CAMEL_PREFIX.length()));
+			}
+			if ("--apilink.validate-only".equals(arg) || "--apilink.validateOnly".equals(arg)) {
+				return Boolean.TRUE;
+			}
+		}
+		return null;
 	}
 
 	public static int run(String[] args, PrintStream out, PrintStream err) {
@@ -111,8 +112,30 @@ public final class ValidateOnlyRunner {
 	private static int validateAll(ApiLinkProperties properties, ConfigurableApplicationContext ctx, PrintStream out,
 			PrintStream err) {
 		List<String> violations = new ArrayList<>();
+		validateCoreAndServerConfig(properties, ctx, violations);
 
-		// 1. Validate core and server-edge apilink.* configuration invariants
+		List<Map.Entry<String, ApiLinkProperties.ServiceConfig>> sortedServices = properties.services()
+			.entrySet()
+			.stream()
+			.sorted(Comparator.comparing(Map.Entry::getKey))
+			.toList();
+		Map<String, List<OpenApiOperationSpec>> compiledByService = compileConfiguredServices(properties, ctx,
+				sortedServices, violations);
+
+		validatePolicyCompilers(properties, violations);
+		validateCompiledJsonSchemas(compiledByService, violations);
+		validateOAuthKeyRing(properties, violations);
+
+		if (!violations.isEmpty()) {
+			printViolations(err, violations);
+			return 1;
+		}
+		printValidSummary(out, properties, sortedServices, compiledByService);
+		return 0;
+	}
+
+	private static void validateCoreAndServerConfig(ApiLinkProperties properties, ConfigurableApplicationContext ctx,
+			List<String> violations) {
 		try {
 			new ApiLinkConfigValidator(properties, ctx.getEnvironment()).validateCore();
 		}
@@ -125,18 +148,14 @@ public final class ValidateOnlyRunner {
 		catch (RuntimeException ex) {
 			violations.add(ex.getMessage());
 		}
+	}
 
-		// 2. Compile every configured service independently to aggregate errors across
-		// all services
+	private static Map<String, List<OpenApiOperationSpec>> compileConfiguredServices(ApiLinkProperties properties,
+			ConfigurableApplicationContext ctx, List<Map.Entry<String, ApiLinkProperties.ServiceConfig>> sortedServices,
+			List<String> violations) {
 		OpenApiCatalogLoader catalogLoader = new OpenApiCatalogLoader(properties, ctx);
 		Map<String, List<OpenApiOperationSpec>> compiledByService = new LinkedHashMap<>();
 		Map<String, String> seenToolOwners = new LinkedHashMap<>();
-
-		List<Map.Entry<String, ApiLinkProperties.ServiceConfig>> sortedServices = properties.services()
-			.entrySet()
-			.stream()
-			.sorted(Comparator.comparing(Map.Entry::getKey))
-			.toList();
 
 		for (Map.Entry<String, ApiLinkProperties.ServiceConfig> entry : sortedServices) {
 			String serviceId = entry.getKey();
@@ -145,26 +164,35 @@ public final class ValidateOnlyRunner {
 				continue;
 			}
 			try {
-				Map<String, OpenApiOperationSpec> serviceOps = catalogLoader.compileService(serviceId, service);
-				List<OpenApiOperationSpec> sortedOps = serviceOps.values()
+				List<OpenApiOperationSpec> sortedOps = catalogLoader.compileService(serviceId, service)
+					.values()
 					.stream()
 					.sorted(Comparator.comparing(OpenApiOperationSpec::toolName))
 					.toList();
-				for (OpenApiOperationSpec op : sortedOps) {
-					String existing = seenToolOwners.putIfAbsent(op.toolName(), serviceId);
-					if (existing != null) {
-						violations.add("Duplicate compiled MCP tool name '" + op.toolName() + "' across services '"
-								+ existing + "' and '" + serviceId + "'");
-					}
-				}
+				registerUniqueToolOwners(serviceId, sortedOps, seenToolOwners, violations);
 				compiledByService.put(serviceId, sortedOps);
 			}
 			catch (RuntimeException ex) {
 				violations.add("service '" + serviceId + "': " + extractActionableError(ex));
 			}
 		}
+		return compiledByService;
+	}
 
-		// 3. Compile PiiRedactor & ResponseProjector policies
+	private static void registerUniqueToolOwners(String serviceId, List<OpenApiOperationSpec> sortedOps,
+			Map<String, String> seenToolOwners, List<String> violations) {
+		for (OpenApiOperationSpec op : sortedOps) {
+			if (seenToolOwners.containsKey(op.toolName())) {
+				violations.add("Duplicate compiled MCP tool name '" + op.toolName() + "' across services '"
+						+ seenToolOwners.get(op.toolName()) + "' and '" + serviceId + "'");
+			}
+			else {
+				seenToolOwners.put(op.toolName(), serviceId);
+			}
+		}
+	}
+
+	private static void validatePolicyCompilers(ApiLinkProperties properties, List<String> violations) {
 		try {
 			new PiiRedactor(properties);
 		}
@@ -177,12 +205,14 @@ public final class ValidateOnlyRunner {
 		catch (RuntimeException ex) {
 			violations.add("response-projections compilation failed: " + extractActionableError(ex));
 		}
+	}
 
-		// 4. Compile Draft 2020-12 JSON Schemas matching ToolInvocationPipeline
+	private static void validateCompiledJsonSchemas(Map<String, List<OpenApiOperationSpec>> compiledByService,
+			List<String> violations) {
 		JsonMapper jsonMapper = JsonMapper.builder().build();
 		SchemaRegistry schemaRegistry = SchemaRegistry.withDialect(ToolInvocationPipeline.SCHEMA_DIALECT);
-		for (Map.Entry<String, List<OpenApiOperationSpec>> entry : compiledByService.entrySet()) {
-			for (OpenApiOperationSpec op : entry.getValue()) {
+		for (List<OpenApiOperationSpec> ops : compiledByService.values()) {
+			for (OpenApiOperationSpec op : ops) {
 				try {
 					JsonNode schemaNode = jsonMapper.valueToTree(op.inputJsonSchema());
 					schemaRegistry.getSchema(schemaNode);
@@ -193,25 +223,30 @@ public final class ValidateOnlyRunner {
 				}
 			}
 		}
+	}
 
-		// 5. Verify AES-256-GCM key ring when OAuth vaulting is enabled
-		if (properties.oauth().isEnabled()) {
-			try {
-				new AesGcmKeyRingTokenCipher(properties);
-			}
-			catch (RuntimeException ex) {
-				violations.add("oauth encryption-keys validation failed: " + extractActionableError(ex));
-			}
+	private static void validateOAuthKeyRing(ApiLinkProperties properties, List<String> violations) {
+		if (!properties.oauth().isEnabled()) {
+			return;
 		}
-
-		if (!violations.isEmpty()) {
-			err.println("INVALID ApiLink configuration (" + violations.size() + " error(s)):");
-			for (String violation : violations) {
-				err.println(" - " + violation);
-			}
-			return 1;
+		try {
+			new AesGcmKeyRingTokenCipher(properties);
 		}
+		catch (RuntimeException ex) {
+			violations.add("oauth encryption-keys validation failed: " + extractActionableError(ex));
+		}
+	}
 
+	private static void printViolations(PrintStream err, List<String> violations) {
+		err.println("INVALID ApiLink configuration (" + violations.size() + " error(s)):");
+		for (String violation : violations) {
+			err.println(" - " + violation);
+		}
+	}
+
+	private static void printValidSummary(PrintStream out, ApiLinkProperties properties,
+			List<Map.Entry<String, ApiLinkProperties.ServiceConfig>> sortedServices,
+			Map<String, List<OpenApiOperationSpec>> compiledByService) {
 		int totalTools = compiledByService.values().stream().mapToInt(List::size).sum();
 		out.println("VALID");
 		out.println("schemaVersion=" + properties.schemaVersion() + " oauthEnabled=" + properties.oauth().isEnabled()
@@ -227,7 +262,6 @@ public final class ValidateOnlyRunner {
 						+ op.pathTemplate() + ")");
 			}
 		}
-		return 0;
 	}
 
 	private static boolean isTruthy(String raw) {

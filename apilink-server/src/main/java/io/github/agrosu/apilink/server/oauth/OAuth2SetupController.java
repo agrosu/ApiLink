@@ -1,25 +1,12 @@
 package io.github.agrosu.apilink.server.oauth;
 
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Clock;
-import java.time.Duration;
-import java.time.Instant;
-import java.util.Arrays;
-import java.util.Base64;
-import java.util.Comparator;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
-import java.util.Set;
-import java.util.UUID;
 
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
@@ -27,16 +14,10 @@ import io.github.agrosu.apilink.config.ApiLinkProperties;
 import io.github.agrosu.apilink.gateway.AuditLogger;
 import io.github.agrosu.apilink.oauth.OAuth2TokenClient;
 import io.github.agrosu.apilink.oauth.OAuth2TokenCoordinator;
-import io.github.agrosu.apilink.spi.OAuthTokenRecord;
-import io.github.agrosu.apilink.spi.OAuthTokenStatusRecord;
-import io.github.agrosu.apilink.spi.OwnerServiceKey;
-import io.github.agrosu.apilink.spi.PendingFlowRecord;
 import io.github.agrosu.apilink.spi.TokenCipher;
 import io.github.agrosu.apilink.spi.TokenVault;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.core.env.Environment;
-import org.springframework.core.env.Profiles;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -48,33 +29,14 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.util.UriComponentsBuilder;
 
-/**
- * Conditional headless-initiated browser OAuth 2.0 setup and lifecycle controller
- * implementing:
- * <ol>
- * <li>{@code POST /admin/oauth/{serviceId}/start}, {@code GET /admin/oauth/status},
- * {@code DELETE /admin/oauth/{serviceId}}, {@code POST /admin/oauth/rotate-keys} (Admin
- * Bearer Auth)</li>
- * <li>{@code GET /oauth/launch/{ticket}} (One-time ticket → per-service SameSite=Lax
- * cookie + 302 to IdP)</li>
- * <li>{@code GET /oauth/{serviceId}/callback} (Browser-binding cookie + atomic state
- * consumption → token vault upsert)</li>
- * </ol>
- */
 @RestController
 @ConditionalOnProperty(prefix = "apilink.oauth", name = "enabled", havingValue = "true")
 public class OAuth2SetupController {
 
 	public static final String BINDING_COOKIE_NAME = "apilink_oauth_bind";
 
-	private static final int RANDOM_TOKEN_BYTES = 32;
-
-	private static final HexFormat HEX = HexFormat.of();
-
-	private static final Set<String> RESERVED_AUTHORIZE_PARAMS = Set.of("response_type", "client_id", "redirect_uri",
-			"state", "scope", "code_challenge", "code_challenge_method");
+	public static final int KEY_ROTATION_BATCH_SIZE = OAuth2KeyRotationService.KEY_ROTATION_BATCH_SIZE;
 
 	private static final String SUCCESS_HTML = """
 			<!doctype html>
@@ -90,352 +52,110 @@ public class OAuth2SetupController {
 			</html>
 			""";
 
-	private final ApiLinkProperties properties;
+	private final OAuth2AdminService adminService;
 
-	private final TokenVault tokenVault;
+	private final OAuth2BrowserFlowService browserFlowService;
 
-	private final TokenCipher tokenCipher;
-
-	private final OAuth2TokenClient tokenClient;
-
-	private final OAuth2TokenCoordinator tokenCoordinator;
-
-	private final AuditLogger auditLogger;
-
-	private final boolean localOnlyProfile;
-
-	private final SecureRandom secureRandom;
-
-	private final Clock clock;
+	private final OAuth2CookiePolicy cookiePolicy;
 
 	@Autowired
-	public OAuth2SetupController(ApiLinkProperties properties, TokenVault tokenVault, TokenCipher tokenCipher,
-			OAuth2TokenClient tokenClient, OAuth2TokenCoordinator tokenCoordinator, AuditLogger auditLogger,
-			Environment environment) {
-		this(properties, tokenVault, tokenCipher, tokenClient, tokenCoordinator, auditLogger,
-				environment.acceptsProfiles(Profiles.of("local")) && !environment.acceptsProfiles(Profiles.of("prod")),
-				new SecureRandom(), Clock.systemUTC());
+	public OAuth2SetupController(OAuth2AdminService adminService, OAuth2BrowserFlowService browserFlowService,
+			OAuth2CookiePolicy cookiePolicy) {
+		this.adminService = Objects.requireNonNull(adminService, "adminService must not be null");
+		this.browserFlowService = Objects.requireNonNull(browserFlowService, "browserFlowService must not be null");
+		this.cookiePolicy = Objects.requireNonNull(cookiePolicy, "cookiePolicy must not be null");
 	}
 
 	OAuth2SetupController(ApiLinkProperties properties, TokenVault tokenVault, TokenCipher tokenCipher,
 			OAuth2TokenClient tokenClient, OAuth2TokenCoordinator tokenCoordinator, AuditLogger auditLogger,
 			boolean localOnlyProfile, SecureRandom secureRandom, Clock clock) {
-		this.properties = Objects.requireNonNull(properties, "properties must not be null");
-		this.tokenVault = Objects.requireNonNull(tokenVault, "tokenVault must not be null");
-		this.tokenCipher = Objects.requireNonNull(tokenCipher, "tokenCipher must not be null");
-		this.tokenClient = Objects.requireNonNull(tokenClient, "tokenClient must not be null");
-		this.tokenCoordinator = Objects.requireNonNull(tokenCoordinator, "tokenCoordinator must not be null");
-		this.auditLogger = Objects.requireNonNull(auditLogger, "auditLogger must not be null");
-		this.localOnlyProfile = localOnlyProfile;
-		this.secureRandom = Objects.requireNonNull(secureRandom, "secureRandom must not be null");
-		this.clock = Objects.requireNonNull(clock, "clock must not be null");
+		this(new OAuth2AdminService(properties, tokenVault, tokenCoordinator,
+				new OAuth2KeyRotationService(tokenVault, tokenCipher, tokenCoordinator, clock), auditLogger),
+				new OAuth2BrowserFlowService(properties,
+						new OAuth2PendingFlowStore(tokenVault, tokenCipher, tokenCoordinator, clock), tokenClient,
+						auditLogger, secureRandom, clock),
+				new OAuth2CookiePolicy(properties, !localOnlyProfile));
 	}
-
-	public static final int KEY_ROTATION_BATCH_SIZE = 100;
 
 	@GetMapping("/admin/oauth/status")
 	public ResponseEntity<OAuthStatusResponse> getOAuthStatus(HttpServletRequest request) {
 		String correlationId = resolveRequestCorrelationId(request);
-		String activeKeyId = properties.oauth().activeKeyId();
-		String ownerId = OwnerServiceKey.DEFAULT_OWNER_ID;
-
-		Map<String, OAuthTokenStatusRecord> storedByService = new LinkedHashMap<>();
-		for (OAuthTokenStatusRecord record : tokenVault.findAllTokenStatusesByOwner(ownerId)) {
-			storedByService.put(record.serviceId(), record);
-		}
-
-		List<OAuthServiceStatus> services = properties.services()
-			.entrySet()
-			.stream()
-			.filter(entry -> entry.getValue() != null && entry.getValue().auth() != null
-					&& entry.getValue().auth().isOAuth2AuthorizationCode())
-			.sorted(Comparator.comparing(Map.Entry::getKey))
-			.map(entry -> toServiceStatus(entry.getKey(), storedByService.get(entry.getKey()), activeKeyId))
-			.toList();
-
-		return ResponseEntity.ok()
-			.headers(noStoreHeaders(correlationId))
-			.body(new OAuthStatusResponse(ownerId, activeKeyId, services));
+		return ResponseEntity.ok().headers(noStoreHeaders(correlationId)).body(adminService.getOAuthStatus());
 	}
 
 	@DeleteMapping("/admin/oauth/{serviceId}")
 	public ResponseEntity<Map<String, Object>> unlinkOAuthService(@PathVariable String serviceId,
 			HttpServletRequest request) {
 		String correlationId = resolveRequestCorrelationId(request);
-		ApiLinkProperties.ServiceConfig service = properties.services().get(serviceId);
-		if (service == null) {
-			return ResponseEntity.status(HttpStatus.NOT_FOUND)
+		return switch (adminService.unlinkService(serviceId, correlationId)) {
+			case OAuth2AdminService.UnlinkOutcome.UnknownService unknown -> ResponseEntity.status(HttpStatus.NOT_FOUND)
 				.headers(noStoreHeaders(correlationId))
-				.body(Map.of("error", "Unknown service: " + serviceId));
-		}
-		if (service.auth() == null || !service.auth().isOAuth2AuthorizationCode()) {
-			return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-				.headers(noStoreHeaders(correlationId))
-				.body(Map.of("error", "Service is not configured for oauth2-authorization-code"));
-		}
-
-		OwnerServiceKey key = OwnerServiceKey.forDefaultOwner(serviceId);
-		Optional<TokenVault.DeleteResult> maybeDeleted = tokenCoordinator.tryExecuteWithKeyLock(key, () -> {
-			TokenVault.DeleteResult result = tokenVault.deleteTokenAndPendingFlows(key);
-			tokenCoordinator.clearForceRefreshEpoch(key);
-			return result;
-		});
-
-		if (maybeDeleted.isEmpty()) {
-			HttpHeaders headers = noStoreHeaders(correlationId);
-			headers.set(HttpHeaders.RETRY_AFTER, "5");
-			return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-				.headers(headers)
-				.body(Map.of("error", "OAuth token lock busy; retry shortly"));
-		}
-
-		TokenVault.DeleteResult deleted = maybeDeleted.get();
-		auditLogger.logOAuthUnlinked(key.ownerId(), serviceId, deleted.tokensDeleted(), deleted.pendingFlowsDeleted(),
-				correlationId);
-
-		Map<String, Object> body = new LinkedHashMap<>();
-		body.put("serviceId", serviceId);
-		body.put("ownerId", key.ownerId());
-		body.put("unlinked", deleted.tokensDeleted() > 0 || deleted.pendingFlowsDeleted() > 0);
-		body.put("tokensDeleted", deleted.tokensDeleted());
-		body.put("pendingFlowsDeleted", deleted.pendingFlowsDeleted());
-		body.put("upstreamRevoked", false);
-
-		return ResponseEntity.ok().headers(noStoreHeaders(correlationId)).body(body);
+				.body(Map.of("error", "Unknown service: " + unknown.serviceId()));
+			case OAuth2AdminService.UnlinkOutcome.NotAuthCodeService ignored ->
+				ResponseEntity.status(HttpStatus.BAD_REQUEST)
+					.headers(noStoreHeaders(correlationId))
+					.body(Map.of("error", "Service is not configured for oauth2-authorization-code"));
+			case OAuth2AdminService.UnlinkOutcome.LockBusy ignored -> {
+				HttpHeaders headers = noStoreHeaders(correlationId);
+				headers.set(HttpHeaders.RETRY_AFTER, "5");
+				yield ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+					.headers(headers)
+					.body(Map.of("error", "OAuth token lock busy; retry shortly"));
+			}
+			case OAuth2AdminService.UnlinkOutcome.Unlinked unlinked -> {
+				Map<String, Object> body = new LinkedHashMap<>();
+				body.put("serviceId", unlinked.serviceId());
+				body.put("ownerId", unlinked.ownerId());
+				body.put("unlinked", unlinked.tokensDeleted() > 0 || unlinked.pendingFlowsDeleted() > 0);
+				body.put("tokensDeleted", unlinked.tokensDeleted());
+				body.put("pendingFlowsDeleted", unlinked.pendingFlowsDeleted());
+				body.put("upstreamRevoked", false);
+				yield ResponseEntity.ok().headers(noStoreHeaders(correlationId)).body(body);
+			}
+		};
 	}
 
 	@PostMapping("/admin/oauth/rotate-keys")
 	public ResponseEntity<Map<String, Object>> rotateEncryptionKeys(HttpServletRequest request) {
-		String activeKeyId = properties.oauth().activeKeyId();
 		String correlationId = resolveRequestCorrelationId(request);
-		int rotatedCount = 0;
-		int skippedCount = 0;
-		int failedCount = 0;
-
-		String afterOwnerId = "";
-		String afterServiceId = "";
-		boolean interrupted = false;
-		while (!interrupted) {
-			List<OAuthTokenRecord> batch = tokenVault.findTokensNotUsingKey(activeKeyId, afterOwnerId, afterServiceId,
-					KEY_ROTATION_BATCH_SIZE);
-			if (batch.isEmpty()) {
-				break;
-			}
-			for (OAuthTokenRecord row : batch) {
-				afterOwnerId = row.ownerId();
-				afterServiceId = row.serviceId();
-				OwnerServiceKey key = new OwnerServiceKey(row.ownerId(), row.serviceId());
-				Optional<RotationOutcome> outcome = tokenCoordinator.tryExecuteWithKeyLock(key,
-						() -> rotateSingleToken(key, activeKeyId));
-				if (outcome.isEmpty()) {
-					skippedCount++;
-					if (Thread.currentThread().isInterrupted()) {
-						interrupted = true;
-						break;
-					}
-					continue;
-				}
-				switch (outcome.get()) {
-					case ROTATED -> rotatedCount++;
-					case SKIPPED -> skippedCount++;
-					case FAILED -> failedCount++;
-				}
-			}
-			if (batch.size() < KEY_ROTATION_BATCH_SIZE) {
-				break;
-			}
-		}
-
-		auditLogger.logOAuthKeysRotated(activeKeyId, rotatedCount, skippedCount, failedCount, correlationId);
-
+		OAuth2AdminService.KeyRotationReport report = adminService.rotateEncryptionKeys(correlationId);
 		return ResponseEntity.ok()
 			.headers(noStoreHeaders(correlationId))
-			.body(Map.of("activeKeyId", activeKeyId, "rotatedCount", rotatedCount, "skippedCount", skippedCount,
-					"failedCount", failedCount));
-	}
-
-	private RotationOutcome rotateSingleToken(OwnerServiceKey key, String activeKeyId) {
-		byte[] accessPlaintext = null;
-		byte[] refreshPlaintext = null;
-		try {
-			Optional<OAuthTokenRecord> currentOpt = tokenVault.findToken(key);
-			if (currentOpt.isEmpty()) {
-				return RotationOutcome.SKIPPED;
-			}
-			OAuthTokenRecord current = currentOpt.get();
-			if (activeKeyId.equals(current.keyId())) {
-				return RotationOutcome.SKIPPED;
-			}
-
-			String accessAad = TokenCipher.accessTokenAad(current.ownerId(), current.serviceId());
-			accessPlaintext = tokenCipher.decrypt(current.keyId(), current.accessTokenIv(), current.accessTokenCt(),
-					accessAad);
-			TokenCipher.EncryptedPayload reencryptedAccess = tokenCipher.encrypt(activeKeyId, accessPlaintext,
-					accessAad);
-
-			byte[] refreshIv = null;
-			byte[] refreshCt = null;
-			if (current.hasRefreshToken()) {
-				String refreshAad = TokenCipher.refreshTokenAad(current.ownerId(), current.serviceId());
-				refreshPlaintext = tokenCipher.decrypt(current.keyId(), current.refreshTokenIv(),
-						current.refreshTokenCt(), refreshAad);
-				TokenCipher.EncryptedPayload reencryptedRefresh = tokenCipher.encrypt(activeKeyId, refreshPlaintext,
-						refreshAad);
-				refreshIv = reencryptedRefresh.iv();
-				refreshCt = reencryptedRefresh.ciphertext();
-			}
-
-			OAuthTokenRecord updated = new OAuthTokenRecord(current.ownerId(), current.serviceId(), current.status(),
-					activeKeyId, reencryptedAccess.iv(), reencryptedAccess.ciphertext(), refreshIv, refreshCt,
-					current.tokenType(), current.scopes(), current.accessTokenExpiresAt(),
-					current.refreshTokenExpiresAt(), current.lastErrorCode(), current.version(), clock.instant());
-			return tokenVault.reencryptToken(updated, current.version(), current.keyId()) ? RotationOutcome.ROTATED
-					: RotationOutcome.SKIPPED;
-		}
-		catch (RuntimeException ex) {
-			return RotationOutcome.FAILED;
-		}
-		finally {
-			if (accessPlaintext != null) {
-				Arrays.fill(accessPlaintext, (byte) 0);
-			}
-			if (refreshPlaintext != null) {
-				Arrays.fill(refreshPlaintext, (byte) 0);
-			}
-		}
-	}
-
-	private enum RotationOutcome {
-
-		ROTATED, SKIPPED, FAILED
-
+			.body(Map.of("activeKeyId", report.activeKeyId(), "rotatedCount", report.rotatedCount(), "skippedCount",
+					report.skippedCount(), "failedCount", report.failedCount()));
 	}
 
 	@PostMapping("/admin/oauth/{serviceId}/start")
 	public ResponseEntity<Map<String, Object>> startOAuthLink(@PathVariable String serviceId,
 			HttpServletRequest request) {
 		String correlationId = resolveRequestCorrelationId(request);
-		ApiLinkProperties.ServiceConfig service = properties.services().get(serviceId);
-		if (service == null) {
-			return ResponseEntity.status(HttpStatus.NOT_FOUND)
+		return switch (browserFlowService.startLink(serviceId, correlationId)) {
+			case OAuth2BrowserFlowService.StartLinkOutcome.UnknownService unknown ->
+				ResponseEntity.status(HttpStatus.NOT_FOUND)
+					.headers(noStoreHeaders(correlationId))
+					.body(Map.of("error", "Unknown service: " + unknown.serviceId()));
+			case OAuth2BrowserFlowService.StartLinkOutcome.NotAuthCodeService ignored ->
+				ResponseEntity.status(HttpStatus.BAD_REQUEST)
+					.headers(noStoreHeaders(correlationId))
+					.body(Map.of("error", "Service is not configured for oauth2-authorization-code"));
+			case OAuth2BrowserFlowService.StartLinkOutcome.Started started -> ResponseEntity.ok()
 				.headers(noStoreHeaders(correlationId))
-				.body(Map.of("error", "Unknown service: " + serviceId));
-		}
-		if (service.auth() == null || !service.auth().isOAuth2AuthorizationCode()) {
-			return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-				.headers(noStoreHeaders(correlationId))
-				.body(Map.of("error", "Service is not configured for oauth2-authorization-code"));
-		}
-
-		String launchTicket = generateRandomBase64Url();
-		String launchTicketHash = sha256Hex(launchTicket);
-
-		Instant now = clock.instant();
-		Instant expiresAt = now.plusSeconds(properties.oauth().stateTtlSeconds());
-		String activeKeyId = properties.oauth().activeKeyId();
-
-		PendingFlowRecord pending = new PendingFlowRecord(null, launchTicketHash, OwnerServiceKey.DEFAULT_OWNER_ID,
-				serviceId, activeKeyId, null, null, null, null, expiresAt, now);
-		tokenVault.insertPendingFlow(pending);
-
-		auditLogger.logOAuthLinkStarted(OwnerServiceKey.DEFAULT_OWNER_ID, serviceId, correlationId);
-
-		String publicBaseUrl = trimTrailingSlash(properties.oauth().publicBaseUrl());
-		String launchUrl = publicBaseUrl + "/oauth/launch/" + launchTicket;
-
-		return ResponseEntity.ok()
-			.headers(noStoreHeaders(correlationId))
-			.body(Map.of("launchUrl", launchUrl, "expiresAt", expiresAt.toString()));
+				.body(Map.of("launchUrl", started.launchUrl(), "expiresAt", started.expiresAt().toString()));
+		};
 	}
 
 	@GetMapping("/oauth/launch/{ticket}")
 	public ResponseEntity<String> launchOAuthFlow(@PathVariable String ticket) {
-		if (ticket == null || ticket.isBlank()) {
-			return forbiddenHtml();
-		}
-
-		String launchTicketHash = sha256Hex(ticket);
-		String state = generateRandomBase64Url();
-		String stateHash = sha256Hex(state);
-		String browserNonce = generateRandomBase64Url();
-		String browserBindingHash = sha256Hex(browserNonce);
-		String activeKeyId = properties.oauth().activeKeyId();
-
-		final String[] generatedCodeVerifier = new String[1];
-
-		Optional<PendingFlowRecord> maybeFlow = tokenVault.consumeLaunchTicket(launchTicketHash, claimed -> {
-			ApiLinkProperties.ServiceConfig service = properties.services().get(claimed.serviceId());
-			boolean pkceEnabled = service == null || service.auth() == null || service.auth().effectivePkceEnabled();
-
-			byte[] pkceIv = null;
-			byte[] pkceCt = null;
-			if (pkceEnabled) {
-				String verifier = generateRandomBase64Url();
-				generatedCodeVerifier[0] = verifier;
-				TokenCipher.EncryptedPayload encryptedVerifier = tokenCipher.encrypt(activeKeyId,
-						verifier.getBytes(StandardCharsets.UTF_8),
-						TokenCipher.pkceVerifierAad(claimed.ownerId(), claimed.serviceId(), stateHash));
-				pkceIv = encryptedVerifier.iv();
-				pkceCt = encryptedVerifier.ciphertext();
+		return switch (browserFlowService.launchFlow(ticket)) {
+			case OAuth2BrowserFlowService.LaunchOutcome.Forbidden ignored -> forbiddenHtml();
+			case OAuth2BrowserFlowService.LaunchOutcome.Redirect redirect -> {
+				ResponseCookie cookie = cookiePolicy.createBindingCookie(redirect.serviceId(), redirect.browserNonce());
+				HttpHeaders headers = noStoreHeaders();
+				headers.setLocation(redirect.authorizeUri());
+				headers.add(HttpHeaders.SET_COOKIE, cookie.toString());
+				yield new ResponseEntity<>(headers, HttpStatus.FOUND);
 			}
-
-			return new PendingFlowRecord(stateHash, claimed.launchTicketHash(), claimed.ownerId(), claimed.serviceId(),
-					activeKeyId, pkceIv, pkceCt, browserBindingHash, claimed.launchConsumedAt(), claimed.expiresAt(),
-					claimed.createdAt());
-		});
-
-		if (maybeFlow.isEmpty()) {
-			return forbiddenHtml();
-		}
-
-		PendingFlowRecord flow = maybeFlow.get();
-		ApiLinkProperties.ServiceConfig service = properties.services().get(flow.serviceId());
-		if (service == null || service.auth() == null || !service.auth().isOAuth2AuthorizationCode()) {
-			return forbiddenHtml();
-		}
-
-		URI location = buildAuthorizeUri(service.auth(), flow.serviceId(), state, generatedCodeVerifier[0]);
-		ResponseCookie cookie = createBindingCookie(flow.serviceId(), browserNonce);
-
-		HttpHeaders headers = noStoreHeaders();
-		headers.setLocation(location);
-		headers.add(HttpHeaders.SET_COOKIE, cookie.toString());
-
-		return new ResponseEntity<>(headers, HttpStatus.FOUND);
-	}
-
-	private URI buildAuthorizeUri(ApiLinkProperties.AuthConfig auth, String serviceId, String state,
-			String codeVerifier) {
-		UriComponentsBuilder authorizeUri = UriComponentsBuilder.fromUriString(auth.authorizeUrl())
-			.queryParam("response_type", "code")
-			.queryParam("client_id", auth.clientId())
-			.queryParam("redirect_uri", callbackUrl(serviceId))
-			.queryParam("state", state);
-
-		if (!auth.scopes().isEmpty()) {
-			authorizeUri.queryParam("scope", String.join(auth.effectiveScopeDelimiter(), auth.scopes()));
-		}
-		if (codeVerifier != null) {
-			authorizeUri.queryParam("code_challenge", pkceS256Challenge(codeVerifier));
-			authorizeUri.queryParam("code_challenge_method", "S256");
-		}
-		for (Map.Entry<String, String> extra : auth.extraAuthorizeParams().entrySet()) {
-			if (extra.getKey() != null && !RESERVED_AUTHORIZE_PARAMS.contains(extra.getKey().toLowerCase(Locale.ROOT))
-					&& extra.getValue() != null) {
-				authorizeUri.queryParam(extra.getKey(), extra.getValue());
-			}
-		}
-		return authorizeUri.encode(StandardCharsets.UTF_8).build().toUri();
-	}
-
-	private ResponseCookie createBindingCookie(String serviceId, String browserNonce) {
-		return ResponseCookie.from(BINDING_COOKIE_NAME, browserNonce)
-			.httpOnly(true)
-			.secure(!localOnlyProfile)
-			.sameSite("Lax")
-			.path(callbackCookiePath(serviceId))
-			.maxAge(Duration.ofSeconds(properties.oauth().stateTtlSeconds()))
-			.build();
+		};
 	}
 
 	@GetMapping("/oauth/{serviceId}/callback")
@@ -443,162 +163,31 @@ public class OAuth2SetupController {
 			@RequestParam(name = "code", required = false) String code,
 			@RequestParam(name = "state", required = false) String state,
 			@RequestParam(name = "error", required = false) String error, HttpServletRequest request) {
-		ApiLinkProperties.ServiceConfig service = properties.services().get(serviceId);
-		if (service == null || service.auth() == null || !service.auth().isOAuth2AuthorizationCode()) {
-			return forbiddenHtml();
-		}
-
-		String correlationId = UUID.randomUUID().toString();
-		ResponseCookie clearCookie = clearBindingCookie(serviceId);
 		String cookieNonce = extractBindingCookie(request);
-
-		if (error != null && !error.isBlank()) {
-			boolean deleted = false;
-			if (state != null && !state.isBlank() && cookieNonce != null && !cookieNonce.isBlank()) {
-				deleted = tokenVault.deletePendingStateIfPresent(sha256Hex(state), serviceId, sha256Hex(cookieNonce));
-			}
-			auditLogger.logOAuthLinkFailed(OwnerServiceKey.DEFAULT_OWNER_ID, serviceId, sanitizeErrorCode(error),
-					correlationId);
-			HttpHeaders headers = noStoreHtmlHeaders();
-			if (deleted) {
-				headers.add(HttpHeaders.SET_COOKIE, clearCookie.toString());
-			}
-			return ResponseEntity.status(HttpStatus.BAD_REQUEST).headers(headers).body(ERROR_HTML);
-		}
-
-		if (code == null || code.isBlank() || state == null || state.isBlank() || cookieNonce == null
-				|| cookieNonce.isBlank()) {
-			auditLogger.logOAuthLinkFailed(OwnerServiceKey.DEFAULT_OWNER_ID, serviceId, "missing_callback_binding",
-					correlationId);
-			return forbiddenHtml();
-		}
-
-		String stateHash = sha256Hex(state);
-		String browserBindingHash = sha256Hex(cookieNonce);
-		Optional<PendingFlowRecord> maybeFlow = tokenVault.consumePendingState(stateHash, serviceId,
-				browserBindingHash);
-		if (maybeFlow.isEmpty()) {
-			auditLogger.logOAuthLinkFailed(OwnerServiceKey.DEFAULT_OWNER_ID, serviceId, "invalid_or_replayed_state",
-					correlationId);
-			return forbiddenHtml();
-		}
-
-		PendingFlowRecord flow = maybeFlow.get();
-		String codeVerifier = decryptPkceVerifier(flow);
-
-		OAuth2TokenClient.TokenResponse tokenResponse;
-		try {
-			tokenResponse = tokenClient.exchangeAuthorizationCode(serviceId, code, callbackUrl(serviceId),
-					codeVerifier);
-		}
-		catch (OAuth2TokenClient.TokenExchangeException ex) {
-			auditLogger.logOAuthLinkFailed(flow.ownerId(), serviceId, ex.errorCode(), correlationId);
-			HttpHeaders headers = noStoreHtmlHeaders();
-			headers.add(HttpHeaders.SET_COOKIE, clearCookie.toString());
-			return ResponseEntity.status(HttpStatus.BAD_GATEWAY).headers(headers).body(ERROR_HTML);
-		}
-
-		if (!encryptAndStoreToken(flow.ownerId(), serviceId, tokenResponse)) {
-			auditLogger.logOAuthLinkFailed(flow.ownerId(), serviceId, "token_lock_busy", correlationId);
-			HttpHeaders headers = noStoreHtmlHeaders();
-			headers.add(HttpHeaders.SET_COOKIE, clearCookie.toString());
-			return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).headers(headers).body(ERROR_HTML);
-		}
-
-		auditLogger.logOAuthLinkCompleted(flow.ownerId(), serviceId, correlationId);
-
-		HttpHeaders headers = noStoreHtmlHeaders();
-		headers.add(HttpHeaders.SET_COOKIE, clearCookie.toString());
-		return ResponseEntity.ok().headers(headers).body(SUCCESS_HTML);
+		return switch (browserFlowService.handleCallback(serviceId, code, state, error, cookieNonce)) {
+			case OAuth2BrowserFlowService.CallbackOutcome.Forbidden ignored -> forbiddenHtml();
+			case OAuth2BrowserFlowService.CallbackOutcome.ProviderError providerError ->
+				htmlResponse(HttpStatus.BAD_REQUEST, ERROR_HTML,
+						providerError.clearCookie() ? cookiePolicy.clearBindingCookie(serviceId) : null);
+			case OAuth2BrowserFlowService.CallbackOutcome.ExchangeFailed ignored ->
+				htmlResponse(HttpStatus.BAD_GATEWAY, ERROR_HTML, cookiePolicy.clearBindingCookie(serviceId));
+			case OAuth2BrowserFlowService.CallbackOutcome.LockBusy ignored ->
+				htmlResponse(HttpStatus.SERVICE_UNAVAILABLE, ERROR_HTML, cookiePolicy.clearBindingCookie(serviceId));
+			case OAuth2BrowserFlowService.CallbackOutcome.Completed ignored ->
+				htmlResponse(HttpStatus.OK, SUCCESS_HTML, cookiePolicy.clearBindingCookie(serviceId));
+		};
 	}
 
-	private String decryptPkceVerifier(PendingFlowRecord flow) {
-		if (!flow.hasPkceVerifier()) {
-			return null;
-		}
-		byte[] verifierBytes = tokenCipher.decrypt(flow.keyId(), flow.pkceVerifierIv(), flow.pkceVerifierCt(),
-				TokenCipher.pkceVerifierAad(flow.ownerId(), flow.serviceId(), flow.stateHash()));
-		try {
-			return new String(verifierBytes, StandardCharsets.UTF_8);
-		}
-		finally {
-			Arrays.fill(verifierBytes, (byte) 0);
-		}
+	static String sha256Hex(String value) {
+		return OAuth2CryptoSupport.sha256Hex(value);
 	}
 
-	private boolean encryptAndStoreToken(String ownerId, String serviceId,
-			OAuth2TokenClient.TokenResponse tokenResponse) {
-		String activeKeyId = properties.oauth().activeKeyId();
-		byte[] accessBytes = tokenResponse.accessToken().getBytes(StandardCharsets.UTF_8);
-		TokenCipher.EncryptedPayload encryptedAccess;
-		try {
-			encryptedAccess = tokenCipher.encrypt(activeKeyId, accessBytes,
-					TokenCipher.accessTokenAad(ownerId, serviceId));
-		}
-		finally {
-			Arrays.fill(accessBytes, (byte) 0);
-		}
-		byte[] refreshIv = null;
-		byte[] refreshCt = null;
-		if (tokenResponse.refreshToken() != null && !tokenResponse.refreshToken().isBlank()) {
-			byte[] refreshBytes = tokenResponse.refreshToken().getBytes(StandardCharsets.UTF_8);
-			try {
-				TokenCipher.EncryptedPayload encryptedRefresh = tokenCipher.encrypt(activeKeyId, refreshBytes,
-						TokenCipher.refreshTokenAad(ownerId, serviceId));
-				refreshIv = encryptedRefresh.iv();
-				refreshCt = encryptedRefresh.ciphertext();
-			}
-			finally {
-				Arrays.fill(refreshBytes, (byte) 0);
-			}
-		}
-
-		OAuthTokenRecord tokenRecord = new OAuthTokenRecord(ownerId, serviceId, OAuthTokenRecord.Status.ACTIVE,
-				activeKeyId, encryptedAccess.iv(), encryptedAccess.ciphertext(), refreshIv, refreshCt,
-				tokenResponse.tokenType(), tokenResponse.scopes(), tokenResponse.accessTokenExpiresAt(),
-				tokenResponse.refreshTokenExpiresAt(), null, 0L, clock.instant());
-		OwnerServiceKey key = new OwnerServiceKey(ownerId, serviceId);
-		return tokenCoordinator.tryExecuteWithKeyLock(key, () -> {
-			tokenVault.upsertInitialToken(tokenRecord);
-			tokenCoordinator.clearForceRefreshEpoch(key);
-			return Boolean.TRUE;
-		}).isPresent();
+	static String pkceS256Challenge(String verifier) {
+		return OAuth2CryptoSupport.pkceS256Challenge(verifier);
 	}
 
 	private static String resolveRequestCorrelationId(HttpServletRequest request) {
 		return AuditLogger.resolveCorrelationId(request == null ? null : request.getHeader("X-Correlation-Id"));
-	}
-
-	private ResponseCookie clearBindingCookie(String serviceId) {
-		return ResponseCookie.from(BINDING_COOKIE_NAME, "")
-			.httpOnly(true)
-			.secure(!localOnlyProfile)
-			.sameSite("Lax")
-			.path(callbackCookiePath(serviceId))
-			.maxAge(Duration.ZERO)
-			.build();
-	}
-
-	private String callbackCookiePath(String serviceId) {
-		String url = callbackUrl(serviceId);
-		try {
-			String rawPath = URI.create(url).getRawPath();
-			if (rawPath != null && !rawPath.isBlank()) {
-				return rawPath;
-			}
-		}
-		catch (IllegalArgumentException ignored) {
-			// Fall through to direct callback path
-		}
-		return callbackPath(serviceId);
-	}
-
-	private String callbackUrl(String serviceId) {
-		return trimTrailingSlash(properties.oauth().publicBaseUrl()) + callbackPath(serviceId);
-	}
-
-	private static String callbackPath(String serviceId) {
-		return "/oauth/" + serviceId + "/callback";
 	}
 
 	private static String extractBindingCookie(HttpServletRequest request) {
@@ -614,61 +203,12 @@ public class OAuth2SetupController {
 		return null;
 	}
 
-	private String generateRandomBase64Url() {
-		byte[] bytes = new byte[RANDOM_TOKEN_BYTES];
-		secureRandom.nextBytes(bytes);
-		return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-	}
-
-	static String sha256Hex(String value) {
-		try {
-			MessageDigest digest = MessageDigest.getInstance("SHA-256");
-			return HEX.formatHex(digest.digest(value.getBytes(StandardCharsets.UTF_8)));
+	private static ResponseEntity<String> htmlResponse(HttpStatus status, String html, ResponseCookie cookie) {
+		HttpHeaders headers = noStoreHtmlHeaders();
+		if (cookie != null) {
+			headers.add(HttpHeaders.SET_COOKIE, cookie.toString());
 		}
-		catch (NoSuchAlgorithmException ex) {
-			throw new IllegalStateException("SHA-256 unavailable", ex);
-		}
-	}
-
-	static String pkceS256Challenge(String verifier) {
-		try {
-			MessageDigest digest = MessageDigest.getInstance("SHA-256");
-			byte[] hashed = digest.digest(verifier.getBytes(StandardCharsets.US_ASCII));
-			return Base64.getUrlEncoder().withoutPadding().encodeToString(hashed);
-		}
-		catch (NoSuchAlgorithmException ex) {
-			throw new IllegalStateException("SHA-256 unavailable", ex);
-		}
-	}
-
-	private static String sanitizeErrorCode(String error) {
-		String cleaned = error.replace('\r', ' ').replace('\n', ' ').trim();
-		return cleaned.length() > 64 ? cleaned.substring(0, 64) : cleaned;
-	}
-
-	private static String trimTrailingSlash(String url) {
-		if (url == null) {
-			return "";
-		}
-		String trimmed = url.trim();
-		return trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed;
-	}
-
-	private static OAuthServiceStatus toServiceStatus(String serviceId, OAuthTokenStatusRecord row,
-			String activeKeyId) {
-		if (row == null) {
-			return new OAuthServiceStatus(serviceId, "UNLINKED", null, false, false, null, null, null, null, null, null,
-					null, null, null);
-		}
-		return new OAuthServiceStatus(serviceId, row.status().name(), row.keyId(),
-				!Objects.equals(activeKeyId, row.keyId()), row.hasRefreshToken(), row.tokenType(), row.scopes(),
-				formatInstant(row.accessTokenExpiresAt()), formatInstant(row.refreshTokenExpiresAt()),
-				row.lastErrorCode(), row.version(), formatInstant(row.updatedAt()),
-				formatInstant(row.lastRefreshedAt()), row.consecutiveRefreshFailures());
-	}
-
-	private static String formatInstant(Instant instant) {
-		return instant == null ? null : instant.toString();
+		return ResponseEntity.status(status).headers(headers).body(html);
 	}
 
 	private static HttpHeaders noStoreHeaders() {

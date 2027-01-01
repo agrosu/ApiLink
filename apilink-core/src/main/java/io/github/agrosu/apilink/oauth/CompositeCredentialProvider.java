@@ -9,16 +9,9 @@ import io.github.agrosu.apilink.spi.CredentialProvider;
 import io.github.agrosu.apilink.spi.OwnerServiceKey;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Service;
 
-/**
- * Always-on {@link CredentialProvider} serving {@code static-header} services directly,
- * delegating {@code oauth2-client-credentials} services to
- * {@link OAuth2ClientCredentialsCoordinator}, and delegating
- * {@code oauth2-authorization-code} services to the conditional
- * {@link OAuth2TokenCoordinator}.
- */
-@Component
+@Service
 public class CompositeCredentialProvider implements CredentialProvider {
 
 	private final ApiLinkProperties properties;

@@ -15,13 +15,6 @@ import io.github.agrosu.apilink.mcp.McpRequestAttributes;
 import io.github.agrosu.apilink.spi.ExecutionContext;
 import org.springframework.web.filter.OncePerRequestFilter;
 
-/**
- * Non-{@code @Component} audit filter instantiated inside {@link SecurityConfig} after
- * {@link McpRequestGuardFilter} on {@code /mcp/**}. Emits a structured
- * {@code TOOL_DENIED} audit event whenever a {@code tools/call} request targets an
- * unknown or disabled tool rejected directly by Spring AI before reaching
- * {@code ToolInvocationPipeline}, without double-logging active tool calls.
- */
 public final class McpAuditFilter extends OncePerRequestFilter {
 
 	private static final String METHOD_TOOLS_CALL = "tools/call";

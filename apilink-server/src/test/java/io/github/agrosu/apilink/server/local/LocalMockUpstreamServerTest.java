@@ -61,7 +61,6 @@ class LocalMockUpstreamServerTest {
 			String base = "http://127.0.0.1:" + port;
 			HttpClient client = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
 
-			// /oauth/authorize valid with and without existing query
 			HttpResponse<String> authOk = client.send(HttpRequest
 				.newBuilder(
 						URI.create(base + "/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb&state=s1"))
@@ -79,7 +78,6 @@ class LocalMockUpstreamServerTest {
 			assertThat(authWithQuery.statusCode()).isEqualTo(302);
 			assertThat(authWithQuery.headers().firstValue("Location").orElse("")).contains("&code=local-auth-code-");
 
-			// /oauth/authorize error branches
 			assertThat(client
 				.send(HttpRequest.newBuilder(URI.create(base + "/oauth/authorize")).GET().build(),
 						HttpResponse.BodyHandlers.ofString())
@@ -95,7 +93,6 @@ class LocalMockUpstreamServerTest {
 					.build(), HttpResponse.BodyHandlers.ofString())
 				.statusCode()).isEqualTo(400);
 
-			// /oauth/token GET -> 405, POST -> 200
 			assertThat(client
 				.send(HttpRequest.newBuilder(URI.create(base + "/oauth/token")).GET().build(),
 						HttpResponse.BodyHandlers.ofString())
@@ -106,7 +103,6 @@ class LocalMockUpstreamServerTest {
 			assertThat(tokenOk.statusCode()).isEqualTo(200);
 			assertThat(tokenOk.body()).contains("local-access-token-");
 
-			// /orders auth + CRUD branches
 			assertThat(client
 				.send(HttpRequest.newBuilder(URI.create(base + "/orders")).GET().build(),
 						HttpResponse.BodyHandlers.ofString())

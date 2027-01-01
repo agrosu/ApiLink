@@ -1,9 +1,5 @@
 package io.github.agrosu.apilink.spi;
 
-/**
- * Immutable per-request execution context propagated from the MCP transport layer through
- * the gateway pipeline and audit logger.
- */
 public record ExecutionContext(String ownerId, String actorType, String actorId, String correlationId,
 		String mcpRequestId, String apilinkRequestId) {
 

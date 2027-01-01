@@ -13,11 +13,6 @@ import org.springframework.http.client.ClientHttpRequestExecution;
 import org.springframework.http.client.ClientHttpRequestInterceptor;
 import org.springframework.http.client.ClientHttpResponse;
 
-/**
- * Per-service pre-dispatch interceptor verifying outbound scheme ({@code https} outside
- * {@code local}), rejecting raw IP literals outside {@code local}, forbidding embedded
- * URI userinfo, and enforcing exact hostname membership in {@code service.allowed-hosts}.
- */
 public final class AllowedHostsInterceptor implements ClientHttpRequestInterceptor {
 
 	private final String serviceId;

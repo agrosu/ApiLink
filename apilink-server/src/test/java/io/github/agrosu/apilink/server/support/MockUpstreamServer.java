@@ -14,10 +14,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
-/**
- * Reusable JDK {@link HttpServer}-based mock OAuth 2.0 IdP and OpenAPI upstream server
- * bound to {@code 127.0.0.1:0} for deterministic integration tests.
- */
 public final class MockUpstreamServer implements AutoCloseable {
 
 	public enum RefreshMode {
@@ -231,8 +227,6 @@ public final class MockUpstreamServer implements AutoCloseable {
 		if ("client_credentials".equals(grantType)) {
 			int seq = clientCredentialsCalls.incrementAndGet();
 			String scope = form.getOrDefault("scope", "orders.read");
-			// RFC 6749 §4.4.3: client_credentials responses must not include
-			// refresh_token
 			String json = """
 					{
 					  "access_token": "cc-access-%d",

@@ -13,11 +13,6 @@ import org.springframework.core.Ordered;
 import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.MapPropertySource;
 
-/**
- * Appends {@code db} to {@code management.endpoint.health.group.readiness.include} when
- * {@code apilink.oauth.enabled=true} so ECS readiness probes verify PostgreSQL
- * connectivity whenever the OAuth 2.0 Token Vault is active.
- */
 public final class OAuthReadinessEnvironmentPostProcessor implements EnvironmentPostProcessor, Ordered {
 
 	private static final String OAUTH_ENABLED_PROPERTY = "apilink.oauth.enabled";

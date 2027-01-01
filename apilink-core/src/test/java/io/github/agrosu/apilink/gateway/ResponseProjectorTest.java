@@ -66,7 +66,6 @@ class ResponseProjectorTest {
 
 		ResponseProjector.ProjectionResult result = projector.project("shop__listOrders", input);
 		assertThat(result.projected()).isTrue();
-		// Must not mutate input tree
 		assertThat(objectMapper.writeValueAsString(input)).isEqualTo(originalBefore);
 
 		JsonNode out = result.node();
@@ -74,15 +73,11 @@ class ResponseProjectorTest {
 		assertThat(out.has("mismatchedObj")).isFalse();
 		assertThat(out.has("mismatchedArr")).isFalse();
 		assertThat(out.get("nextCursor").asString()).isEqualTo("cur_2");
-		// Overlapping paths (customer + customer.id) collapse to broader ancestor
-		// (customer)
 		assertThat(out.get("customer").get("id").asString()).isEqualTo("c-1");
 		assertThat(out.get("customer").get("name").asString()).isEqualTo("Alice");
 		assertThat(out.get("customer").get("tier").asString()).isEqualTo("GOLD");
-		// Matched empty array preserved as []
 		assertThat(out.get("emptyItems").isArray()).isTrue();
 		assertThat(out.get("emptyItems")).isEmpty();
-		// Array element cardinality preserved; missing selected fields emit {}
 		assertThat(out.get("items")).hasSize(2);
 		assertThat(out.get("items").get(0).get("id").asString()).isEqualTo("ord-1");
 		assertThat(out.get("items").get(0).get("status").asString()).isEqualTo("PAID");
@@ -90,7 +85,6 @@ class ResponseProjectorTest {
 		assertThat(out.get("items").get(1).isObject()).isTrue();
 		assertThat(out.get("items").get(1)).isEmpty();
 
-		// Root array projection ([].id, [].status) and empty root array []
 		JsonNode rootArr = objectMapper.readTree("[{\"id\":\"1\",\"status\":\"OK\",\"extra\":1},{\"extra\":2}]");
 		JsonNode rootArrOut = projector.project("shop__listRootArray", rootArr).node();
 		assertThat(rootArrOut).hasSize(2);
@@ -103,7 +97,6 @@ class ResponseProjectorTest {
 		assertThat(emptyRootArr.isArray()).isTrue();
 		assertThat(emptyRootArr).isEmpty();
 
-		// Root primitives: null passes through, non-null yields {}
 		assertThat(projector.project("shop__listOrders", NullNode.getInstance()).node().isNull()).isTrue();
 		JsonNode primitiveOut = projector.project("shop__listOrders", StringNode.valueOf("hello")).node();
 		assertThat(primitiveOut.isObject()).isTrue();
@@ -142,7 +135,6 @@ class ResponseProjectorTest {
 		assertThat(out.get("emptyArr")).isEmpty();
 		assertThat(out.get("badBranch").asString()).isEqualTo("scalar-preserved");
 
-		// Root array and root primitive
 		JsonNode rootOut = projector
 			.project("shop__listRoot", objectMapper.readTree("[{\"id\":1,\"secretBlob\":\"drop\"}]"))
 			.node();
@@ -178,8 +170,6 @@ class ResponseProjectorTest {
 
 	@Test
 	void pipelineExecutesProjectorBeforeTruncatorAndStillRedactsSurvivingPii() {
-		// 60 items * ~600 bytes = ~36 KB > 24576 byte budget, but after projecting out
-		// 'hugeBlob', fits in ~3 KB without truncation
 		ObjectNode envelope = objectMapper.createObjectNode();
 		ArrayNode items = objectMapper.createArrayNode();
 		String hugeBlob = "x".repeat(550);
@@ -236,8 +226,6 @@ class ResponseProjectorTest {
 
 			assertThat(res).isInstanceOf(InvocationResult.Completed.class);
 			InvocationResult.Completed completed = (InvocationResult.Completed) res;
-			// All 60 items survived WITHOUT truncation because hugeBlob was projected out
-			// first
 			assertThat(completed.truncated()).isFalse();
 			assertThat(completed.redactionCount()).isEqualTo(60);
 			assertThat(completed.jsonBody()).doesNotContain("hugeBlob")

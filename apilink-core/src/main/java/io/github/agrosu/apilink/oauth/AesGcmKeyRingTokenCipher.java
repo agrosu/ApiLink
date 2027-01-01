@@ -21,11 +21,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
-/**
- * {@link TokenCipher} backed by an in-memory versioned AES-256-GCM key ring
- * ({@code AES/GCM/NoPadding}, 128-bit auth tag, fresh 96-bit {@link SecureRandom} IV per
- * write, and UTF-8 canonical AAD binding).
- */
 @Component
 @ConditionalOnProperty(prefix = "apilink.oauth", name = "enabled", havingValue = "true")
 public class AesGcmKeyRingTokenCipher implements TokenCipher {

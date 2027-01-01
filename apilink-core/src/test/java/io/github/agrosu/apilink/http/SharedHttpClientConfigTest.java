@@ -128,33 +128,28 @@ class SharedHttpClientConfigTest {
 		RestClient patientClient = clients.openApiClient("patient");
 		RestClient isolatedClient = clients.openApiClient("other");
 
-		// 1. Redirect handling disabled
 		int redirectStatus = patientClient.get()
 			.uri("http://127.0.0.1:" + port + "/redirect")
 			.exchange((req, res) -> res.getStatusCode().value());
 		assertThat(redirectStatus).isEqualTo(302);
 		assertThat(redirectTargetHits.get()).isZero();
 
-		// 2. Automatic retries disabled
 		assertThatThrownBy(() -> patientClient.get()
 			.uri("http://127.0.0.1:" + port + "/drop-connection")
 			.exchange((req, res) -> res.getStatusCode().value())).isInstanceOf(ResourceAccessException.class);
 		assertThat(flakyHits.get()).isEqualTo(1);
 
-		// 3. Auto-decompression disabled (raw gzip bytes preserved untouched)
 		BoundedStreamReader reader = new BoundedStreamReader();
 		byte[] rawGzip = patientClient.get()
 			.uri("http://127.0.0.1:" + port + "/gzip")
 			.exchange((req, res) -> reader.read(res.getBody(), BoundedStreamReader.DEFAULT_MAX_BYTES));
 		assertThat(rawGzip).isEqualTo(gzipPayload);
 
-		// 4. Per-service AllowedHostsInterceptor isolation
 		assertThatThrownBy(() -> isolatedClient.get()
 			.uri("http://127.0.0.1:" + port + "/gzip")
 			.exchange((req, res) -> res.getStatusCode().value())).isInstanceOf(SsrfBlockedException.class)
 			.hasMessageContaining("not in allowed-hosts");
 
-		// 5. Per-service read timeout wiring
 		assertThatThrownBy(() -> fastTimeoutClient.get()
 			.uri("http://127.0.0.1:" + port + "/slow")
 			.exchange((req, res) -> res.getStatusCode().value())).isInstanceOf(ResourceAccessException.class);
@@ -164,7 +159,6 @@ class SharedHttpClientConfigTest {
 			.exchange((req, res) -> res.getStatusCode().value());
 		assertThat(slowStatus).isEqualTo(200);
 
-		// 6. Streaming via RestClient.exchange into BoundedStreamReader
 		byte[] exactOneMb = patientClient.get()
 			.uri("http://127.0.0.1:" + port + "/exact-1mb")
 			.exchange((req, res) -> reader.read(res.getBody(), res.getHeaders().getContentLength(),
@@ -212,14 +206,11 @@ class SharedHttpClientConfigTest {
 		assertThat(SsrfIpValidator.isRawIpLiteral("api.shop.example.com")).isFalse();
 		assertThat(SsrfIpValidator.isRawIpLiteral("v2.123.example.com")).isFalse();
 
-		// IPv6 bracket normalization under local profile: unbracketed "::1" matches
-		// http://[::1]:18089
 		AllowedHostsInterceptor localIpv6Interceptor = new AllowedHostsInterceptor("local-v6", List.of("::1"), true);
 		localIpv6Interceptor.validateUri(URI.create("http://[::1]:18089/orders"));
 		assertThat(SsrfIpValidator.normalizeHostForMatch("[::1]")).isEqualTo("::1");
 		assertThat(SsrfIpValidator.normalizeHostForMatch("::1")).isEqualTo("::1");
 
-		// Null service entry in map does not throw NPE in SharedHttpClientConfig builders
 		Map<String, ApiLinkProperties.ServiceConfig> withNull = new java.util.LinkedHashMap<>();
 		withNull.put("broken", null);
 		ApiLinkProperties propsWithNull = new ApiLinkProperties(1,

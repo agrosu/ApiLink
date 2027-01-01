@@ -7,12 +7,7 @@ import java.util.Objects;
 import org.apache.hc.client5.http.DnsResolver;
 import org.apache.hc.client5.http.SystemDefaultDnsResolver;
 
-/**
- * Stateless Apache HttpClient 5 {@link DnsResolver} validating every resolved
- * {@link InetAddress} via {@link SsrfIpValidator} immediately before socket connect,
- * preventing TOCTOU DNS-rebinding attacks against internal metadata endpoints.
- */
-public final class SsrfValidatingDnsResolver implements DnsResolver {
+public class SsrfValidatingDnsResolver implements DnsResolver {
 
 	private final SsrfIpValidator ipValidator;
 

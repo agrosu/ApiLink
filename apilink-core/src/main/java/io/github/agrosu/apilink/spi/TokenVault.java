@@ -6,31 +6,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
 
-/**
- * DB-agnostic persistence SPI for vaulted OAuth 2.0 tokens and browser-bound PKCE pending
- * flows.
- *
- * <p>
- * Implementations backed by any database (PostgreSQL, MySQL, Oracle, SQL Server, document
- * stores, etc.) MUST honor the following concurrency, clock, and security invariants:
- * <ul>
- * <li><strong>Authoritative store clock for leases:</strong>
- * {@link #tryClaimRefreshLease} and {@link #releaseRefreshLease} must evaluate lease
- * expiration and backoff timestamps against the backing store's authoritative clock
- * rather than individual JVM wall clocks so multi-instance clock skew cannot cause
- * concurrent spends of a rotating refresh token.</li>
- * <li><strong>Owner-only CAS on refresh commit:</strong> {@link #saveRefreshedToken} must
- * match
- * {@code (ownerId, serviceId, version == expectedVersion, refreshLeaseOwner == leaseOwner)}
- * <em>without</em> rejecting rows whose lease timestamp has elapsed, so a slow provider
- * refresh still persists a rotated refresh token if no peer claimed the lease.</li>
- * <li><strong>Short transaction boundaries:</strong> Implementations must never hold
- * database connections open across outbound HTTP calls.</li>
- * <li><strong>Atomic single-use flow consumption:</strong> {@link #consumeLaunchTicket}
- * and {@link #consumePendingState} must consume each ticket/state atomically so replays
- * fail closed.</li>
- * </ul>
- */
 public interface TokenVault {
 
 	record DeleteResult(int tokensDeleted, int pendingFlowsDeleted) {
@@ -42,19 +17,12 @@ public interface TokenVault {
 
 	Optional<OAuthTokenStatusRecord> findTokenStatus(OwnerServiceKey key);
 
-	/**
-	 * Returns a ciphertext-free list of {@code ACTIVE} token rows that hold a refresh
-	 * token, ordered oldest {@code lastRefreshedAt} first, for background refresh
-	 * selection.
-	 */
 	List<OAuthTokenStatusRecord> findRefreshCandidates();
 
-	/** Returns the last row in the ordered candidate set when starting a traversal. */
 	default Optional<RefreshPosition> findRefreshScanEnd() {
 		return findRefreshCandidates().stream().map(RefreshPosition::from).max(RefreshPosition.ORDER);
 	}
 
-	/** Reads a page after the cursor, up to and including the traversal boundary. */
 	default List<OAuthTokenStatusRecord> findRefreshCandidates(RefreshPosition after, RefreshPosition through,
 			int limit) {
 		return findRefreshCandidates().stream()

@@ -17,11 +17,6 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-/**
- * Emits single-line ECS-compatible structured audit events via SLF4J {@code addKeyValue}
- * and records bounded-cardinality Micrometer metrics. Never logs bearer tokens, OAuth
- * query parameters, cookies, or raw upstream payloads.
- */
 @Component
 public class AuditLogger {
 
@@ -77,11 +72,6 @@ public class AuditLogger {
 
 	private final MeterRegistry meterRegistry;
 
-	/**
-	 * Spring constructor that uses the host application's {@link MeterRegistry} when
-	 * available, falling back to an internal {@link SimpleMeterRegistry} so
-	 * {@code apilink-core} consumers without Spring Boot Actuator still start cleanly.
-	 */
 	@Autowired
 	public AuditLogger(ObjectProvider<MeterRegistry> meterRegistryProvider) {
 		this(Objects.requireNonNull(meterRegistryProvider, "meterRegistryProvider must not be null")
@@ -108,39 +98,53 @@ public class AuditLogger {
 			ActionType actionType, String httpMethod, String decision, String upstreamRequestId, int upstreamStatus,
 			long latencyMsTotal, long latencyMsUpstream, int redactedFieldCount, boolean responseTruncated,
 			int responseBytes) {
-		logToolResult(context, serviceId, toolName, pathTemplate, actionType, httpMethod, decision, upstreamRequestId,
-				upstreamStatus, latencyMsTotal, latencyMsUpstream, redactedFieldCount, responseTruncated, responseBytes,
-				false, null);
+		logToolResult(new ToolResultEvent(context, serviceId, toolName, pathTemplate, actionType, httpMethod, decision,
+				upstreamRequestId, upstreamStatus, latencyMsTotal, latencyMsUpstream, redactedFieldCount,
+				responseTruncated, responseBytes, false, null));
 	}
 
 	public void logToolResult(ExecutionContext context, String serviceId, String toolName, String pathTemplate,
 			ActionType actionType, String httpMethod, String decision, String upstreamRequestId, int upstreamStatus,
 			long latencyMsTotal, long latencyMsUpstream, int redactedFieldCount, boolean responseTruncated,
 			int responseBytes, boolean responseProjected, Long retryAfterSeconds) {
-		String safeTool = sanitize(toolName);
-		String safeMethod = sanitizeOrUnknown(httpMethod);
-		String safeOutcome = sanitizeOrUnknown(decision);
+		logToolResult(new ToolResultEvent(context, serviceId, toolName, pathTemplate, actionType, httpMethod, decision,
+				upstreamRequestId, upstreamStatus, latencyMsTotal, latencyMsUpstream, redactedFieldCount,
+				responseTruncated, responseBytes, responseProjected, retryAfterSeconds));
+	}
+
+	public void logToolResult(ToolResultEvent result) {
+		Objects.requireNonNull(result, "result must not be null");
+		String safeTool = sanitize(result.toolName());
+		String safeMethod = sanitizeOrUnknown(result.httpMethod());
+		String safeOutcome = sanitizeOrUnknown(result.decision());
 
 		LoggingEventBuilder event = log.atInfo().addKeyValue("event_type", EVENT_TOOL_RESULT);
-		addExecutionContext(event, context);
-		event.addKeyValue("service_id", sanitize(serviceId))
+		addExecutionContext(event, result.context());
+		event.addKeyValue("service_id", sanitize(result.serviceId()))
 			.addKeyValue("tool_name", safeTool)
-			.addKeyValue("path_template", sanitize(pathTemplate))
-			.addKeyValue("action_type", actionType == null ? ActionType.UNKNOWN.name() : actionType.name())
+			.addKeyValue("path_template", sanitize(result.pathTemplate()))
+			.addKeyValue("action_type",
+					result.actionType() == null ? ActionType.UNKNOWN.name() : result.actionType().name())
 			.addKeyValue("decision", safeOutcome)
-			.addKeyValue("upstream_request_id", sanitize(upstreamRequestId))
-			.addKeyValue("upstream_status", upstreamStatus)
-			.addKeyValue("latency_ms_total", Math.max(0L, latencyMsTotal))
-			.addKeyValue("latency_ms_upstream", Math.max(0L, latencyMsUpstream))
-			.addKeyValue("redacted_field_count", Math.max(0, redactedFieldCount))
-			.addKeyValue("response_projected", responseProjected)
-			.addKeyValue("response_truncated", responseTruncated)
-			.addKeyValue("response_bytes", Math.max(0, responseBytes));
-		if (retryAfterSeconds != null) {
-			event.addKeyValue("retry_after_seconds", Math.max(0L, retryAfterSeconds));
+			.addKeyValue("upstream_request_id", sanitize(result.upstreamRequestId()))
+			.addKeyValue("upstream_status", result.upstreamStatus())
+			.addKeyValue("latency_ms_total", Math.max(0L, result.latencyMsTotal()))
+			.addKeyValue("latency_ms_upstream", Math.max(0L, result.latencyMsUpstream()))
+			.addKeyValue("redacted_field_count", Math.max(0, result.redactedFieldCount()))
+			.addKeyValue("response_projected", result.responseProjected())
+			.addKeyValue("response_truncated", result.responseTruncated())
+			.addKeyValue("response_bytes", Math.max(0, result.responseBytes()));
+		if (result.retryAfterSeconds() != null) {
+			event.addKeyValue("retry_after_seconds", Math.max(0L, result.retryAfterSeconds()));
 		}
 		event.log("Tool execution completed");
 
+		recordToolResultMetrics(safeTool, safeMethod, safeOutcome, result.latencyMsTotal(), result.latencyMsUpstream(),
+				result.redactedFieldCount());
+	}
+
+	private void recordToolResultMetrics(String safeTool, String safeMethod, String safeOutcome, long latencyMsTotal,
+			long latencyMsUpstream, int redactedFieldCount) {
 		String metricTool = safeTool.isEmpty() ? UNKNOWN_TAG : safeTool;
 		Counter.builder(METRIC_TOOL_CALLS)
 			.tag("tool", metricTool)
@@ -172,20 +176,26 @@ public class AuditLogger {
 
 	public void logToolDenied(ExecutionContext context, String serviceId, String toolName, String pathTemplate,
 			String httpMethod, String decision, long latencyMsTotal, boolean knownTool) {
-		String safeTool = sanitize(toolName);
-		String safeMethod = sanitizeOrUnknown(httpMethod);
-		String safeDecision = sanitizeOrUnknown(decision);
+		logToolDenied(new ToolDeniedEvent(context, serviceId, toolName, pathTemplate, httpMethod, decision,
+				latencyMsTotal, knownTool));
+	}
+
+	public void logToolDenied(ToolDeniedEvent denied) {
+		Objects.requireNonNull(denied, "denied must not be null");
+		String safeTool = sanitize(denied.toolName());
+		String safeMethod = sanitizeOrUnknown(denied.httpMethod());
+		String safeDecision = sanitizeOrUnknown(denied.decision());
 
 		LoggingEventBuilder event = log.atWarn().addKeyValue("event_type", EVENT_TOOL_DENIED);
-		addExecutionContext(event, context);
-		event.addKeyValue("service_id", sanitize(serviceId))
+		addExecutionContext(event, denied.context());
+		event.addKeyValue("service_id", sanitize(denied.serviceId()))
 			.addKeyValue("tool_name", safeTool)
-			.addKeyValue("path_template", sanitize(pathTemplate))
+			.addKeyValue("path_template", sanitize(denied.pathTemplate()))
 			.addKeyValue("decision", safeDecision)
-			.addKeyValue("latency_ms_total", Math.max(0L, latencyMsTotal))
+			.addKeyValue("latency_ms_total", Math.max(0L, denied.latencyMsTotal()))
 			.log("Tool invocation denied");
 
-		String metricTool = (knownTool && !safeTool.isEmpty()) ? safeTool : UNKNOWN_TAG;
+		String metricTool = (denied.knownTool() && !safeTool.isEmpty()) ? safeTool : UNKNOWN_TAG;
 		Counter.builder(METRIC_TOOL_CALLS)
 			.tag("tool", metricTool)
 			.tag("method", safeMethod)
@@ -197,7 +207,17 @@ public class AuditLogger {
 			.tag("method", safeMethod)
 			.tag("outcome", safeDecision)
 			.register(meterRegistry)
-			.record(Math.max(0L, latencyMsTotal), TimeUnit.MILLISECONDS);
+			.record(Math.max(0L, denied.latencyMsTotal()), TimeUnit.MILLISECONDS);
+	}
+
+	public record ToolResultEvent(ExecutionContext context, String serviceId, String toolName, String pathTemplate,
+			ActionType actionType, String httpMethod, String decision, String upstreamRequestId, int upstreamStatus,
+			long latencyMsTotal, long latencyMsUpstream, int redactedFieldCount, boolean responseTruncated,
+			int responseBytes, boolean responseProjected, Long retryAfterSeconds) {
+	}
+
+	public record ToolDeniedEvent(ExecutionContext context, String serviceId, String toolName, String pathTemplate,
+			String httpMethod, String decision, long latencyMsTotal, boolean knownTool) {
 	}
 
 	public void logOAuthLinkStarted(String ownerId, String serviceId, String correlationId) {
@@ -338,11 +358,6 @@ public class AuditLogger {
 			.addKeyValue("actor_id", sanitize(context.actorId()));
 	}
 
-	/**
-	 * Resolves and sanitizes an inbound {@code X-Correlation-Id} header value (stripping
-	 * control characters and capping length at 128 chars), generating a random UUID when
-	 * absent or blank.
-	 */
 	public static String resolveCorrelationId(String rawHeader) {
 		String cleaned = sanitize(rawHeader);
 		return cleaned.isEmpty() ? UUID.randomUUID().toString() : cleaned;

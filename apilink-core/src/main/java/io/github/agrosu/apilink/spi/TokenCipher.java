@@ -3,10 +3,6 @@ package io.github.agrosu.apilink.spi;
 import java.util.Arrays;
 import java.util.Objects;
 
-/**
- * Authenticated encryption SPI for protecting OAuth 2.0 tokens and PKCE verifiers at
- * rest.
- */
 public interface TokenCipher {
 
 	EncryptedPayload encrypt(String keyId, byte[] plaintext, String aad);

@@ -94,7 +94,7 @@ class OAuth2BackgroundRefreshIT {
 	private ApiLinkProperties properties;
 
 	@Autowired
-	private JdbcTokenVault tokenVault;
+	private JpaTokenVault tokenVault;
 
 	@Autowired
 	private TokenCipher tokenCipher;
@@ -168,7 +168,6 @@ class OAuth2BackgroundRefreshIT {
 		seedToken("access-v0", "refresh-v0", Instant.now().plusSeconds(3600), null, Duration.ofHours(13));
 		assertThat(tokenVault.tryClaimRefreshLease(shopKey, 0L, "instance-1", 1L, true)).isTrue();
 
-		// Simulate lease expiring and instance-2 claiming it
 		jdbcClient.sql(
 				"UPDATE oauth_tokens SET refresh_lease_owner = 'instance-2', refresh_lease_until = now() + interval '60 seconds'")
 			.update();
@@ -211,7 +210,6 @@ class OAuth2BackgroundRefreshIT {
 	@Test
 	void requestPathIgnoresBackoffWhileBackgroundPathRespectsIt() {
 		seedToken("access-expired", "refresh-v0", Instant.now().minusSeconds(60), null, Duration.ofHours(13));
-		// Set backoff: owner NULL, refresh_lease_until in the future
 		jdbcClient.sql(
 				"UPDATE oauth_tokens SET refresh_lease_owner = NULL, refresh_lease_until = now() + interval '600 seconds'")
 			.update();
@@ -219,12 +217,10 @@ class OAuth2BackgroundRefreshIT {
 		OAuth2TokenCoordinator inst = new OAuth2TokenCoordinator(properties, tokenVault, tokenCipher, tokenClient,
 				auditLogger, Clock.systemUTC(), "instance-1", 60L);
 
-		// Background path honors backoff and skips
 		assertThat(inst.refreshInBackground(shopKey).outcome())
 			.isEqualTo(OAuth2TokenCoordinator.BackgroundRefreshOutcome.SKIPPED);
 		assertThat(mockUpstream.refreshCalls()).isZero();
 
-		// Request path ignores backoff and refreshes immediately
 		CredentialProvider.ResolvedCredential cred = inst.resolve(shopKey);
 		assertThat(cred.tokenVersion()).hasValue(1L);
 		assertThat(mockUpstream.refreshCalls()).isEqualTo(1);

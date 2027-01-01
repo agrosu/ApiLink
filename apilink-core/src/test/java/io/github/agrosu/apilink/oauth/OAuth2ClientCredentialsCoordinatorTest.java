@@ -56,18 +56,15 @@ class OAuth2ClientCredentialsCoordinatorTest {
 		assertThat(first.headerValue()).isEqualTo("Bearer tok-1");
 		assertThat(first.tokenVersion()).isEqualTo(OptionalLong.of(1L));
 
-		// Redacted toString() on cached record
 		OAuth2ClientCredentialsCoordinator.CachedClientToken cached = coordinator.cachedTokenForTest("billing");
 		assertThat(cached).isNotNull();
 		assertThat(cached.toString()).contains("[REDACTED]").doesNotContain("tok-1");
 
-		// Still fresh (200s remaining > 60s skew) -> cache hit
 		clock.advance(Duration.ofSeconds(100));
 		CredentialProvider.ResolvedCredential hit = coordinator.resolve(BILLING_KEY);
 		assertThat(hit.headerValue()).isEqualTo("Bearer tok-1");
 		verify(tokenClient, times(1)).requestClientCredentialsToken("billing");
 
-		// Within skew window (50s remaining <= 60s skew) -> proactive refresh
 		clock.advance(Duration.ofSeconds(150));
 		CredentialProvider.ResolvedCredential refreshed = coordinator.resolve(BILLING_KEY);
 		assertThat(refreshed.headerValue()).isEqualTo("Bearer tok-2");
@@ -131,18 +128,14 @@ class OAuth2ClientCredentialsCoordinatorTest {
 		CredentialProvider.ResolvedCredential v1 = coordinator.resolve(BILLING_KEY);
 		assertThat(v1.tokenVersion()).isEqualTo(OptionalLong.of(1L));
 
-		// 401 on v1 -> force-refreshes to v2 and starts 30s cooldown on v2
 		CredentialProvider.ResolvedCredential v2 = coordinator.forceRefreshIfVersionMatches(BILLING_KEY, 1L);
 		assertThat(v2.headerValue()).isEqualTo("Bearer tok-v2");
 		assertThat(v2.tokenVersion()).isEqualTo(OptionalLong.of(2L));
 
-		// Peer thread with stale v1 skips IdP and receives v2 directly
 		CredentialProvider.ResolvedCredential skipped = coordinator.forceRefreshIfVersionMatches(BILLING_KEY, 1L);
 		assertThat(skipped.headerValue()).isEqualTo("Bearer tok-v2");
 		verify(tokenClient, times(2)).requestClientCredentialsToken("billing");
 
-		// Immediate 401 on v2 within 30s cooldown -> rejected non-retryable without
-		// hitting IdP
 		clock.advance(Duration.ofSeconds(10));
 		assertThatThrownBy(() -> coordinator.forceRefreshIfVersionMatches(BILLING_KEY, 2L))
 			.isInstanceOf(ApiLinkException.class)
@@ -153,7 +146,6 @@ class OAuth2ClientCredentialsCoordinatorTest {
 			});
 		verify(tokenClient, times(2)).requestClientCredentialsToken("billing");
 
-		// After 30s cooldown expires -> force-refresh succeeds to v3
 		clock.advance(Duration.ofSeconds(25));
 		CredentialProvider.ResolvedCredential v3 = coordinator.forceRefreshIfVersionMatches(BILLING_KEY, 2L);
 		assertThat(v3.headerValue()).isEqualTo("Bearer tok-v3");
@@ -178,7 +170,6 @@ class OAuth2ClientCredentialsCoordinatorTest {
 		CredentialProvider.ResolvedCredential initial = coordinator.resolve(BILLING_KEY);
 		assertThat(coordinator.cachedTokenForTest("billing")).isNotNull();
 
-		// Permanent 4xx evicts cached token and throws non-retryable UPSTREAM_ERROR
 		assertThatThrownBy(
 				() -> coordinator.forceRefreshIfVersionMatches(BILLING_KEY, initial.tokenVersion().getAsLong()))
 			.isInstanceOf(ApiLinkException.class)
@@ -189,7 +180,6 @@ class OAuth2ClientCredentialsCoordinatorTest {
 			});
 		assertThat(coordinator.cachedTokenForTest("billing")).isNull();
 
-		// 429 maps to retryable RATE_LIMITED with retryAfterSeconds
 		assertThatThrownBy(() -> coordinator.resolve(BILLING_KEY)).isInstanceOf(ApiLinkException.class)
 			.satisfies(ex -> {
 				ApiLinkException aex = (ApiLinkException) ex;
@@ -198,7 +188,6 @@ class OAuth2ClientCredentialsCoordinatorTest {
 				assertThat(aex.retryAfterSeconds()).isEqualTo(42L);
 			});
 
-		// Transient 503 maps to retryable UPSTREAM_ERROR
 		assertThatThrownBy(() -> coordinator.resolve(BILLING_KEY)).isInstanceOf(ApiLinkException.class)
 			.satisfies(ex -> {
 				ApiLinkException aex = (ApiLinkException) ex;
@@ -206,7 +195,6 @@ class OAuth2ClientCredentialsCoordinatorTest {
 				assertThat(aex.retryable()).isTrue();
 			});
 
-		// Never increments DB persistence failure counter
 		assertThat(meters.find(AuditLogger.METRIC_OAUTH_REFRESH_PERSIST_FAILURES).counter()).isNull();
 	}
 

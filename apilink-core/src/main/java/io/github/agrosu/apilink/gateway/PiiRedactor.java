@@ -22,13 +22,6 @@ import tools.jackson.databind.node.JsonNodeFactory;
 import tools.jackson.databind.node.ObjectNode;
 import tools.jackson.databind.node.StringNode;
 
-/**
- * Linear-time Google RE2J PII redactor traversing Jackson 3 {@link JsonNode} trees (max
- * recursion depth 64). Redacts case-insensitive {@code field-names} across string and
- * non-string values, scans object keys and string leaves against built-in and custom RE2J
- * patterns, and fails closed with {@link ApiLinkException.ErrorCode#REDACTION_FAILED} on
- * depth breaches or unexpected errors.
- */
 @Component
 public class PiiRedactor {
 
@@ -74,24 +67,35 @@ public class PiiRedactor {
 			ApiLinkProperties.ServicePiiRedactionOverride override) {
 		boolean enabled = Boolean.TRUE.equals(config.enabled());
 		String mask = config.mask() == null || config.mask().isEmpty() ? "[REDACTED]" : config.mask();
+		List<List<String>> sensitiveSegments = compileSensitiveSegments(config, override);
+		Set<String> excludedFields = compileExcludedFields(config.excludeFieldNames());
+		List<Pattern> patterns = compilePatterns(config, override);
+		return new CompiledRedactionPolicy(enabled, mask, sensitiveSegments, excludedFields, patterns);
+	}
 
+	private static List<List<String>> compileSensitiveSegments(ApiLinkProperties.PiiRedactionProperties config,
+			ApiLinkProperties.ServicePiiRedactionOverride override) {
 		List<String> combinedFields = new ArrayList<>(config.fieldNames());
 		if (override != null) {
 			combinedFields.addAll(override.extraFieldNames());
 		}
-		List<List<String>> sensitiveSegmentSequences = combinedFields.stream()
+		return combinedFields.stream()
 			.filter(f -> f != null && !f.isBlank())
 			.map(PiiRedactor::splitIdentifierSegments)
 			.filter(segments -> !segments.isEmpty())
 			.toList();
+	}
 
-		Set<String> normalizedExcludedFields = config.excludeFieldNames()
-			.stream()
+	private static Set<String> compileExcludedFields(List<String> excludeFieldNames) {
+		return excludeFieldNames.stream()
 			.filter(f -> f != null && !f.isBlank())
 			.map(PiiRedactor::normalizeIdentifier)
 			.filter(s -> !s.isEmpty())
 			.collect(Collectors.toUnmodifiableSet());
+	}
 
+	private static List<Pattern> compilePatterns(ApiLinkProperties.PiiRedactionProperties config,
+			ApiLinkProperties.ServicePiiRedactionOverride override) {
 		List<Pattern> compiled = new ArrayList<>();
 		for (String name : config.builtInPatterns()) {
 			if (name == null || name.isBlank()) {
@@ -103,29 +107,25 @@ public class PiiRedactor {
 			}
 			compiled.add(Pattern.compile(expr));
 		}
-		for (Map.Entry<String, String> custom : config.customRe2jPatterns().entrySet()) {
-			if (custom.getValue() != null && !custom.getValue().isBlank()) {
-				compiled.add(Pattern.compile(custom.getValue()));
-			}
-		}
+		addCustomPatterns(compiled, config.customRe2jPatterns());
 		if (override != null) {
-			for (Map.Entry<String, String> extra : override.extraCustomRe2jPatterns().entrySet()) {
-				if (extra.getValue() != null && !extra.getValue().isBlank()) {
-					compiled.add(Pattern.compile(extra.getValue()));
-				}
+			addCustomPatterns(compiled, override.extraCustomRe2jPatterns());
+		}
+		return List.copyOf(compiled);
+	}
+
+	private static void addCustomPatterns(List<Pattern> target, Map<String, String> customPatterns) {
+		for (String regex : customPatterns.values()) {
+			if (regex != null && !regex.isBlank()) {
+				target.add(Pattern.compile(regex));
 			}
 		}
-		return new CompiledRedactionPolicy(enabled, mask, sensitiveSegmentSequences, normalizedExcludedFields,
-				List.copyOf(compiled));
 	}
 
 	public RedactionResult redact(JsonNode rootNode) {
 		return redact(null, rootNode, null);
 	}
 
-	/**
-	 * Redacts a {@link JsonNode} tree using the default global policy.
-	 */
 	public RedactionResult redact(JsonNode rootNode, String truncatedSourceField) {
 		return redact(null, rootNode, truncatedSourceField);
 	}
@@ -134,14 +134,6 @@ public class PiiRedactor {
 		return redact(serviceId, rootNode, null);
 	}
 
-	/**
-	 * Redacts a {@link JsonNode} tree using the pre-compiled policy for {@code serviceId}
-	 * (falling back to the global default policy). When {@code truncatedSourceField} is
-	 * provided (from a {@link JsonTruncator} wrapper whose top-level array was moved
-	 * under {@code "data"}) and matches a configured sensitive field name, the root
-	 * {@code "data"} property is redacted as a sensitive field so truncation cannot
-	 * bypass field-name redaction.
-	 */
 	public RedactionResult redact(String serviceId, JsonNode rootNode, String truncatedSourceField) {
 		Objects.requireNonNull(rootNode, "rootNode must not be null");
 		CompiledRedactionPolicy policy = policyFor(serviceId);
@@ -163,18 +155,10 @@ public class PiiRedactor {
 		}
 	}
 
-	/**
-	 * Redacts an arbitrary short text string (e.g., sanitized upstream error summary)
-	 * with compiled RE2J patterns using the default global policy.
-	 */
 	public String redactText(String text) {
 		return redactText(null, text);
 	}
 
-	/**
-	 * Redacts an arbitrary short text string with compiled RE2J patterns for
-	 * {@code serviceId}.
-	 */
 	public String redactText(String serviceId, String text) {
 		CompiledRedactionPolicy policy = policyFor(serviceId);
 		if (text == null || text.isEmpty() || !policy.enabled()) {
@@ -206,39 +190,10 @@ public class PiiRedactor {
 			return node;
 		}
 		if (node instanceof ObjectNode objectNode) {
-			ObjectNode result = JsonNodeFactory.instance.objectNode();
-			for (Map.Entry<String, JsonNode> entry : objectNode.properties()) {
-				String rawKey = entry.getKey();
-				JsonNode rawVal = entry.getValue();
-
-				boolean sensitiveField = isSensitiveFieldName(policy, rawKey)
-						|| (depth == 0 && redactRootData && "data".equals(rawKey));
-				String safeKey = applyPatterns(policy, rawKey, counter);
-				String targetKey = safeKey;
-				if (result.has(targetKey)) {
-					int suffix = 2;
-					while (result.has(safeKey + "_" + suffix)) {
-						suffix++;
-					}
-					targetKey = safeKey + "_" + suffix;
-				}
-
-				if (sensitiveField && rawVal != null && !rawVal.isNull()) {
-					result.set(targetKey, StringNode.valueOf(policy.mask()));
-					counter.count++;
-				}
-				else {
-					result.set(targetKey, walk(policy, rawVal, depth + 1, counter, false));
-				}
-			}
-			return result;
+			return walkObject(policy, objectNode, depth, counter, redactRootData);
 		}
 		if (node instanceof ArrayNode arrayNode) {
-			ArrayNode result = JsonNodeFactory.instance.arrayNode();
-			for (JsonNode element : arrayNode) {
-				result.add(walk(policy, element, depth + 1, counter, false));
-			}
-			return result;
+			return walkArray(policy, arrayNode, depth, counter);
 		}
 		if (node.isString()) {
 			String original = node.asString();
@@ -246,6 +201,47 @@ public class PiiRedactor {
 			return original.equals(redacted) ? node : StringNode.valueOf(redacted);
 		}
 		return node;
+	}
+
+	private ObjectNode walkObject(CompiledRedactionPolicy policy, ObjectNode objectNode, int depth,
+			RedactionCounter counter, boolean redactRootData) {
+		ObjectNode result = JsonNodeFactory.instance.objectNode();
+		for (Map.Entry<String, JsonNode> entry : objectNode.properties()) {
+			String rawKey = entry.getKey();
+			JsonNode rawVal = entry.getValue();
+			boolean sensitiveField = isSensitiveFieldName(policy, rawKey)
+					|| (depth == 0 && redactRootData && "data".equals(rawKey));
+			String targetKey = resolveUniqueRedactedKey(result, applyPatterns(policy, rawKey, counter));
+
+			if (sensitiveField && rawVal != null && !rawVal.isNull()) {
+				result.set(targetKey, StringNode.valueOf(policy.mask()));
+				counter.count++;
+			}
+			else {
+				result.set(targetKey, walk(policy, rawVal, depth + 1, counter, false));
+			}
+		}
+		return result;
+	}
+
+	private ArrayNode walkArray(CompiledRedactionPolicy policy, ArrayNode arrayNode, int depth,
+			RedactionCounter counter) {
+		ArrayNode result = JsonNodeFactory.instance.arrayNode();
+		for (JsonNode element : arrayNode) {
+			result.add(walk(policy, element, depth + 1, counter, false));
+		}
+		return result;
+	}
+
+	private static String resolveUniqueRedactedKey(ObjectNode target, String safeKey) {
+		if (!target.has(safeKey)) {
+			return safeKey;
+		}
+		int suffix = 2;
+		while (target.has(safeKey + "_" + suffix)) {
+			suffix++;
+		}
+		return safeKey + "_" + suffix;
 	}
 
 	boolean isSensitiveFieldName(String fieldName) {
@@ -348,11 +344,20 @@ public class PiiRedactor {
 		if (!allowPlural || target.length() < 3) {
 			return false;
 		}
-		if (target.endsWith("s") || target.endsWith("x") || target.endsWith("ch") || target.endsWith("sh")) {
-			return candidate.length() == target.length() + 2 && candidate.startsWith(target)
-					&& candidate.endsWith("es");
+		String pluralSuffix = requiresEsPlural(target) ? "es" : "s";
+		return candidate.length() == target.length() + pluralSuffix.length() && candidate.startsWith(target)
+				&& candidate.endsWith(pluralSuffix);
+	}
+
+	private static final List<String> ES_PLURAL_ENDINGS = List.of("s", "x", "ch", "sh");
+
+	private static boolean requiresEsPlural(String word) {
+		for (String ending : ES_PLURAL_ENDINGS) {
+			if (word.endsWith(ending)) {
+				return true;
+			}
 		}
-		return candidate.length() == target.length() + 1 && candidate.startsWith(target) && candidate.endsWith("s");
+		return false;
 	}
 
 	private static String applyPatterns(CompiledRedactionPolicy policy, String input, RedactionCounter counter) {

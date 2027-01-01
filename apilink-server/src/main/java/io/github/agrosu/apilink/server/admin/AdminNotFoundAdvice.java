@@ -12,13 +12,6 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.servlet.NoHandlerFoundException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
-/**
- * Ensures authenticated {@code /admin/**} requests with no matching controller (for
- * example {@code /admin/oauth/**} when {@code apilink.oauth.enabled=false}) return a
- * clean {@code 404} with {@code Cache-Control: no-store} instead of triggering an
- * internal {@code /error} dispatch that would be masked as {@code 403} by the catch-all
- * security chain.
- */
 @RestControllerAdvice
 public class AdminNotFoundAdvice {
 

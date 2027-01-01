@@ -3,9 +3,6 @@ package io.github.agrosu.apilink.spi;
 import java.time.Instant;
 import java.util.Objects;
 
-/**
- * Immutable persistence record representing a row in {@code oauth_pending_flows}.
- */
 public record PendingFlowRecord(String stateHash, String launchTicketHash, String ownerId, String serviceId,
 		String keyId, byte[] pkceVerifierIv, byte[] pkceVerifierCt, String browserBindingHash, Instant launchConsumedAt,
 		Instant expiresAt, Instant createdAt) {

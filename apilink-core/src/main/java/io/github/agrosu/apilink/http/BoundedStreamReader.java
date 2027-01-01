@@ -4,13 +4,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 
-/**
- * Reads an upstream response {@link InputStream} into memory with a strict byte ceiling
- * (default {@code 1 MiB = 1,048,576} bytes), aborting immediately with
- * {@link ResponseTooLargeException} on the first byte beyond the cap or when a
- * {@code Content-Length} header exceeds the cap.
- */
-public final class BoundedStreamReader {
+public class BoundedStreamReader {
 
 	public static final int DEFAULT_MAX_BYTES = 1_048_576;
 

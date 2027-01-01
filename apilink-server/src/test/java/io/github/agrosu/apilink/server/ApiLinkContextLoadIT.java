@@ -7,6 +7,8 @@ import java.util.Map;
 
 import javax.sql.DataSource;
 
+import jakarta.persistence.EntityManagerFactory;
+
 import io.modelcontextprotocol.server.McpStatelessServerFeatures;
 import io.modelcontextprotocol.spec.McpSchema;
 import io.github.agrosu.apilink.oauth.OAuth2BackgroundRefreshScheduler;
@@ -121,6 +123,9 @@ class ApiLinkContextLoadIT {
 		ObjectProvider<JdbcClient> jdbcClientProvider;
 
 		@Autowired
+		ObjectProvider<EntityManagerFactory> entityManagerFactoryProvider;
+
+		@Autowired
 		ObjectProvider<OAuth2BackgroundRefreshScheduler> backgroundRefreshSchedulerProvider;
 
 		@Autowired
@@ -131,6 +136,7 @@ class ApiLinkContextLoadIT {
 			assertThat(dataSourceProvider.getIfAvailable()).isNull();
 			assertThat(flywayProvider.getIfAvailable()).isNull();
 			assertThat(jdbcClientProvider.getIfAvailable()).isNull();
+			assertThat(entityManagerFactoryProvider.getIfAvailable()).isNull();
 			assertThat(backgroundRefreshSchedulerProvider.getIfAvailable()).isNull();
 			assertThat(environment.getProperty("management.endpoint.health.group.readiness.include"))
 				.isEqualTo("readinessState");
@@ -141,8 +147,6 @@ class ApiLinkContextLoadIT {
 
 			RestClient client = RestClient.builder().baseUrl("http://127.0.0.1:" + port).build();
 
-			// Always-on GET /admin/services works with zero DB beans and requires admin
-			// token
 			ResponseEntity<String> adminServices = client.get()
 				.uri("/admin/services")
 				.header(HttpHeaders.AUTHORIZATION, "Bearer " + TEST_ADMIN_TOKEN)
@@ -156,8 +160,6 @@ class ApiLinkContextLoadIT {
 				.doesNotContain("billing-secret")
 				.doesNotContain("test-static-upstream-token");
 
-			// Conditional GET /admin/oauth/status returns 404 with no-store when
-			// apilink.oauth.enabled=false
 			ResponseEntity<String> oauthStatusRes = client.get()
 				.uri("/admin/oauth/status")
 				.header(HttpHeaders.AUTHORIZATION, "Bearer " + TEST_ADMIN_TOKEN)

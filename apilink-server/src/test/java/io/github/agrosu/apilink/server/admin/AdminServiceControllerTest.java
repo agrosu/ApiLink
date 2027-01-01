@@ -26,8 +26,6 @@ class AdminServiceControllerTest {
 	@Test
 	void returnsDeterministicallySortedSecretFreeCatalogWithSecurityHeaders() {
 		Map<String, ApiLinkProperties.ServiceConfig> services = new LinkedHashMap<>();
-		// Deliberately insert in reverse alphabetical order to assert deterministic
-		// sorting
 		services.put("zeta", new ApiLinkProperties.ServiceConfig("file:/var/secrets/internal-zeta-spec.yaml",
 				SPEC_SHA256, "https://api.zeta.example.com", List.of("api.zeta.example.com", "auth.zeta.example.com"),
 				2500, 12000,
@@ -80,8 +78,6 @@ class AdminServiceControllerTest {
 		ObjectMapper mapper = new ObjectMapper();
 		String json = mapper.writeValueAsString(response.getBody());
 
-		// Must never leak secrets, default-header values, or raw local filesystem spec
-		// paths
 		assertThat(json).doesNotContain("super-secret-zeta-client-secret")
 			.doesNotContain("super-secret-static-api-key-value")
 			.doesNotContain("application/vnd.zeta+json")

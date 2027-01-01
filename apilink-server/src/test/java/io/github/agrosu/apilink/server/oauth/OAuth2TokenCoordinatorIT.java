@@ -92,7 +92,7 @@ class OAuth2TokenCoordinatorIT {
 	OAuth2TokenCoordinator coordinator;
 
 	@Autowired
-	JdbcTokenVault tokenVault;
+	JpaTokenVault tokenVault;
 
 	@Autowired
 	TokenCipher tokenCipher;
@@ -155,8 +155,6 @@ class OAuth2TokenCoordinatorIT {
 			String persistedRefresh = decryptRefresh(afterRotation);
 			assertThat(persistedRefresh).startsWith("refresh-rotated-");
 
-			// Expire the access token and verify OMIT_REFRESH preserves the rotated
-			// refresh token
 			jdbcClient.sql(
 					"UPDATE oauth_tokens SET access_token_expires_at = now() - interval '10 seconds' WHERE owner_id = 'default' AND service_id = 'shop'")
 				.update();
@@ -202,7 +200,6 @@ class OAuth2TokenCoordinatorIT {
 		assertThat(meterRegistry.get(AuditLogger.METRIC_OAUTH_REAUTH_REQUIRED).tag("service", "shop").counter().count())
 			.isEqualTo(beforeCount + 1.0);
 
-		// Subsequent call must fail closed immediately without calling IdP again
 		assertThatThrownBy(() -> coordinator.resolve(shopKey)).isInstanceOf(ApiLinkException.class)
 			.extracting(ex -> ((ApiLinkException) ex).errorCode())
 			.isEqualTo(ApiLinkException.ErrorCode.REAUTH_REQUIRED);
@@ -227,12 +224,8 @@ class OAuth2TokenCoordinatorIT {
 		ExecutorService pool = Executors.newSingleThreadExecutor();
 		try {
 			Future<CredentialProvider.ResolvedCredential> inFlight = pool.submit(() -> coordinator.resolve(shopKey));
-			// Let worker complete Tx 1 (reading version 0) and block on slow IdP HTTP
-			// call
 			Thread.sleep(100);
 
-			// Simulate another gateway instance rotating version 0 -> version 1 with a
-			// fresh valid token
 			TokenCipher.EncryptedPayload encAccess = tokenCipher.encrypt("v1",
 					"access-fresh-from-peer-v1".getBytes(StandardCharsets.UTF_8),
 					AesGcmKeyRingTokenCipher.accessTokenAad("default", "shop"));
@@ -244,8 +237,6 @@ class OAuth2TokenCoordinatorIT {
 					"orders.read", Instant.now().plusSeconds(3600), Instant.now().plusSeconds(86400), null, 1L,
 					Instant.now()));
 
-			// Worker receives invalid_grant, CAS markReauthRequired(..., 0L) returns
-			// false, re-reads fresh v1 token
 			CredentialProvider.ResolvedCredential resolved = inFlight.get(5, TimeUnit.SECONDS);
 			assertThat(resolved.headerValue()).isEqualTo("Bearer access-fresh-from-peer-v1");
 			assertThat(resolved.tokenVersion()).hasValue(1L);
@@ -294,8 +285,6 @@ class OAuth2TokenCoordinatorIT {
 		assertThat(forced.tokenVersion()).hasValue(1L);
 		assertThat(mockUpstream.refreshCalls()).isEqualTo(1);
 
-		// Immediate repeat force-refresh against the newly persisted version 1 must trip
-		// the 30s cooldown
 		assertThatThrownBy(() -> coordinator.forceRefreshIfVersionMatches(shopKey, 1L))
 			.isInstanceOf(ApiLinkException.class)
 			.extracting(ex -> ((ApiLinkException) ex).errorCode())
@@ -312,13 +301,10 @@ class OAuth2TokenCoordinatorIT {
 		ExecutorService pool = Executors.newSingleThreadExecutor();
 		try {
 			Future<CredentialProvider.ResolvedCredential> inFlight = pool.submit(() -> coordinator.resolve(shopKey));
-			// Give the worker thread a moment to enter the refresh and register on the
-			// Phaser
 			Thread.sleep(100);
 
 			coordinator.stop();
 
-			// After stop() returns, the in-flight Tx 2 must already be committed
 			CredentialProvider.ResolvedCredential result = inFlight.get(5, TimeUnit.SECONDS);
 			assertThat(result.headerValue()).startsWith("Bearer access-refreshed-");
 			assertThat(tokenVault.findToken(shopKey).orElseThrow().version()).isEqualTo(1L);

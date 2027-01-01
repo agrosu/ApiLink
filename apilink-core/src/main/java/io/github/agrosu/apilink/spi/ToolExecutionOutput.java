@@ -4,10 +4,6 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.OptionalLong;
 
-/**
- * Bounded raw HTTP execution result returned by an upstream connector before response
- * truncation and PII redaction.
- */
 public record ToolExecutionOutput(int statusCode, byte[] rawBodyBytes, String contentType, String upstreamRequestId,
 		OptionalLong retryAfterSeconds) {
 

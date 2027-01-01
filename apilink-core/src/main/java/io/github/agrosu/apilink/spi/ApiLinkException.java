@@ -2,10 +2,6 @@ package io.github.agrosu.apilink.spi;
 
 import java.util.Objects;
 
-/**
- * Standardized domain exception mapped to structured MCP {@code isError: true} tool
- * results.
- */
 public final class ApiLinkException extends RuntimeException {
 
 	public enum ErrorCode {

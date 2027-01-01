@@ -12,7 +12,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
-import io.github.agrosu.apilink.gateway.ResponseProjector;
 import io.github.agrosu.apilink.http.OutboundHeaderPolicy;
 import io.github.agrosu.apilink.http.SsrfIpValidator;
 import org.springframework.beans.factory.InitializingBean;
@@ -20,10 +19,6 @@ import org.springframework.core.env.Environment;
 import org.springframework.core.env.Profiles;
 import org.springframework.stereotype.Component;
 
-/**
- * Fail-closed startup validator enforcing ApiLink security, OAuth 2.0, response-budget,
- * and declarative service invariants before the gateway accepts traffic.
- */
 @Component
 public class ApiLinkConfigValidator implements InitializingBean {
 
@@ -37,19 +32,11 @@ public class ApiLinkConfigValidator implements InitializingBean {
 
 	public static final int AES_256_KEY_BYTES = 32;
 
+	public static final int MAX_TOOL_NAME_LENGTH = 64;
+
 	private static final Pattern SERVICE_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]{1,32}$");
 
 	private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
-
-	private static final Pattern TOOL_ALIAS_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]+$");
-
-	public static final int MAX_TOOL_NAME_LENGTH = 64;
-
-	private static final Set<String> VALID_CLIENT_AUTH_METHODS = Set.of("client_secret_basic", "client_secret_post",
-			"none");
-
-	private static final Set<String> VALID_CLIENT_CREDENTIALS_AUTH_METHODS = Set.of("client_secret_basic",
-			"client_secret_post");
 
 	private static final Set<String> VALID_BUILT_IN_PII_PATTERNS = Set.of("email", "phone", "jwt", "bearer");
 
@@ -67,12 +54,6 @@ public class ApiLinkConfigValidator implements InitializingBean {
 		validateCore();
 	}
 
-	/**
-	 * Validates core ApiLink configuration (schema version, defaults, OAuth key-ring when
-	 * enabled, and declarative service definitions). Server-edge properties such as
-	 * bearer tokens, MCP CORS origins, and OAuth public callback URLs are validated
-	 * separately by {@code apilink-server}.
-	 */
 	public void validateCore() {
 		List<String> violations = collectCoreViolations();
 		if (!violations.isEmpty()) {
@@ -89,23 +70,26 @@ public class ApiLinkConfigValidator implements InitializingBean {
 		if (localProfile && prodProfile) {
 			violations.add("Refusing to boot with both 'local' and 'prod' Spring profiles active simultaneously");
 		}
-
 		if (properties.schemaVersion() == null || properties.schemaVersion() != SUPPORTED_SCHEMA_VERSION) {
 			violations.add("apilink.schema-version must be " + SUPPORTED_SCHEMA_VERSION);
 		}
 
 		validateDefaults(properties.defaults(), violations);
-
 		boolean oauthEnabled = properties.oauth().isEnabled();
 		if (oauthEnabled) {
 			validateOAuthKeyRing(properties.oauth(), violations);
 		}
-
 		validateServices(properties.services(), properties.defaults(), oauthEnabled, localProfile, violations);
 		return violations;
 	}
 
 	private void validateDefaults(ApiLinkProperties.DefaultsProperties defaults, List<String> violations) {
+		validateDefaultBudgets(defaults, violations);
+		validateDefaultRateLimits(defaults.rateLimit(), violations);
+		validateDefaultPiiRedaction(defaults.piiRedaction(), violations);
+	}
+
+	private void validateDefaultBudgets(ApiLinkProperties.DefaultsProperties defaults, List<String> violations) {
 		if (defaults.maxToolsPerService() <= 0) {
 			violations.add("apilink.defaults.max-tools-per-service must be > 0");
 		}
@@ -129,8 +113,9 @@ public class ApiLinkConfigValidator implements InitializingBean {
 		if (defaults.maxResponseReadBytes() > 0 && returnBytes > defaults.maxResponseReadBytes()) {
 			violations.add("apilink.defaults.max-response-return-bytes must be <= max-response-read-bytes");
 		}
+	}
 
-		ApiLinkProperties.RateLimitProperties rateLimit = defaults.rateLimit();
+	private void validateDefaultRateLimits(ApiLinkProperties.RateLimitProperties rateLimit, List<String> violations) {
 		if (rateLimit.perInstanceReadPerMinute() <= 0) {
 			violations.add("apilink.defaults.rate-limit.per-instance-read-per-minute must be > 0");
 		}
@@ -144,8 +129,9 @@ public class ApiLinkConfigValidator implements InitializingBean {
 			violations.add(
 					"apilink.defaults.rate-limit.per-instance-write-per-hour must be >= per-instance-write-per-minute");
 		}
+	}
 
-		ApiLinkProperties.PiiRedactionProperties pii = defaults.piiRedaction();
+	private void validateDefaultPiiRedaction(ApiLinkProperties.PiiRedactionProperties pii, List<String> violations) {
 		if (Boolean.TRUE.equals(pii.enabled()) && (pii.mask() == null || pii.mask().isBlank())) {
 			violations.add("apilink.defaults.pii-redaction.mask must not be blank when redaction is enabled");
 		}
@@ -162,7 +148,6 @@ public class ApiLinkConfigValidator implements InitializingBean {
 	}
 
 	private void validateOAuthKeyRing(ApiLinkProperties.OAuthProperties oauth, List<String> violations) {
-
 		String activeKeyId = oauth.activeKeyId();
 		Map<String, String> keys = oauth.encryptionKeys();
 		if (activeKeyId == null || activeKeyId.isBlank()) {
@@ -178,26 +163,28 @@ public class ApiLinkConfigValidator implements InitializingBean {
 					+ "' is not present in apilink.oauth.encryption-keys");
 		}
 		for (Map.Entry<String, String> entry : keys.entrySet()) {
-			String keyId = entry.getKey();
-			String encoded = entry.getValue();
-			if (keyId == null || keyId.isBlank()) {
-				violations.add("apilink.oauth.encryption-keys contains a blank key id");
-				continue;
+			validateEncryptionKeyEntry(entry.getKey(), entry.getValue(), violations);
+		}
+	}
+
+	private void validateEncryptionKeyEntry(String keyId, String encoded, List<String> violations) {
+		if (keyId == null || keyId.isBlank()) {
+			violations.add("apilink.oauth.encryption-keys contains a blank key id");
+			return;
+		}
+		if (encoded == null || encoded.isBlank()) {
+			violations.add("apilink.oauth.encryption-keys." + keyId + " must not be blank");
+			return;
+		}
+		try {
+			byte[] decoded = Base64.getDecoder().decode(encoded.trim());
+			if (decoded.length != AES_256_KEY_BYTES) {
+				violations.add("apilink.oauth.encryption-keys." + keyId + " must decode to exactly " + AES_256_KEY_BYTES
+						+ " bytes (got " + decoded.length + ")");
 			}
-			if (encoded == null || encoded.isBlank()) {
-				violations.add("apilink.oauth.encryption-keys." + keyId + " must not be blank");
-				continue;
-			}
-			try {
-				byte[] decoded = Base64.getDecoder().decode(encoded.trim());
-				if (decoded.length != AES_256_KEY_BYTES) {
-					violations.add("apilink.oauth.encryption-keys." + keyId + " must decode to exactly "
-							+ AES_256_KEY_BYTES + " bytes (got " + decoded.length + ")");
-				}
-			}
-			catch (IllegalArgumentException ex) {
-				violations.add("apilink.oauth.encryption-keys." + keyId + " is not valid Base64");
-			}
+		}
+		catch (IllegalArgumentException ex) {
+			violations.add("apilink.oauth.encryption-keys." + keyId + " is not valid Base64");
 		}
 	}
 
@@ -216,25 +203,31 @@ public class ApiLinkConfigValidator implements InitializingBean {
 				violations.add(prefix + " must not be null");
 				continue;
 			}
-
-			validateSpec(prefix, service, violations);
-			Set<String> normalizedAllowedHosts = validateAllowedHosts(prefix, service.allowedHosts(), localProfile,
-					violations);
-			validateAbsoluteUrl(prefix + ".base-url", service.baseUrl(), localProfile, normalizedAllowedHosts, true,
-					violations);
-
-			if (service.connectTimeoutMs() != null && service.connectTimeoutMs() <= 0) {
-				violations.add(prefix + ".connect-timeout-ms must be > 0");
-			}
-			if (service.readTimeoutMs() != null && service.readTimeoutMs() <= 0) {
-				violations.add(prefix + ".read-timeout-ms must be > 0");
-			}
-
-			validateAuth(prefix, service.auth(), oauthEnabled, localProfile, normalizedAllowedHosts, violations);
-			validateDefaultHeaders(prefix, service.defaultHeaders(), service.auth(), violations);
-			validateServiceOverrides(prefix, service, defaults, violations);
-			validateExpose(prefix, serviceId, service.expose(), violations);
+			validateSingleService(prefix, serviceId, service, defaults, oauthEnabled, localProfile, violations);
 		}
+	}
+
+	private void validateSingleService(String prefix, String serviceId, ApiLinkProperties.ServiceConfig service,
+			ApiLinkProperties.DefaultsProperties defaults, boolean oauthEnabled, boolean localProfile,
+			List<String> violations) {
+		validateSpec(prefix, service, violations);
+		Set<String> normalizedAllowedHosts = validateAllowedHosts(prefix, service.allowedHosts(), localProfile,
+				violations);
+		validateAbsoluteUrl(prefix + ".base-url", service.baseUrl(), localProfile, normalizedAllowedHosts, true,
+				violations);
+
+		if (service.connectTimeoutMs() != null && service.connectTimeoutMs() <= 0) {
+			violations.add(prefix + ".connect-timeout-ms must be > 0");
+		}
+		if (service.readTimeoutMs() != null && service.readTimeoutMs() <= 0) {
+			violations.add(prefix + ".read-timeout-ms must be > 0");
+		}
+
+		AuthConfigValidator.validate(prefix, service.auth(), oauthEnabled, localProfile, normalizedAllowedHosts,
+				violations);
+		validateDefaultHeaders(prefix, service.defaultHeaders(), service.auth(), violations);
+		validateServiceOverrides(prefix, service, defaults, violations);
+		ExposeConfigValidator.validate(prefix, serviceId, service.expose(), violations);
 	}
 
 	private void validateSpec(String prefix, ApiLinkProperties.ServiceConfig service, List<String> violations) {
@@ -269,7 +262,7 @@ public class ApiLinkConfigValidator implements InitializingBean {
 				continue;
 			}
 			String host = SsrfIpValidator.normalizeHostForMatch(rawHost);
-			if (host.contains("*") || host.contains("/") || host.contains("://") || host.contains(" ")) {
+			if (containsForbiddenHostSyntax(host)) {
 				violations.add(prefix + ".allowed-hosts[" + i
 						+ "] must be an exact hostname without scheme, path, or wildcards");
 				continue;
@@ -283,87 +276,8 @@ public class ApiLinkConfigValidator implements InitializingBean {
 		return normalized;
 	}
 
-	private void validateAuth(String prefix, ApiLinkProperties.AuthConfig auth, boolean oauthEnabled,
-			boolean localProfile, Set<String> allowedHosts, List<String> violations) {
-		if (auth == null || auth.type() == null || auth.type().isBlank()) {
-			violations.add(prefix
-					+ ".auth.type must be 'oauth2-authorization-code', 'oauth2-client-credentials', or 'static-header'");
-			return;
-		}
-
-		if (auth.isOAuth2AuthorizationCode()) {
-			if (!oauthEnabled) {
-				violations.add(prefix + ".auth.type is 'oauth2-authorization-code' but apilink.oauth.enabled is false");
-			}
-			validateAbsoluteUrl(prefix + ".auth.authorize-url", auth.authorizeUrl(), localProfile, allowedHosts, false,
-					violations);
-			validateAbsoluteUrl(prefix + ".auth.token-url", auth.tokenUrl(), localProfile, allowedHosts, false,
-					violations);
-			if (auth.clientId() == null || auth.clientId().isBlank()) {
-				violations.add(prefix + ".auth.client-id must not be blank");
-			}
-			String method = auth.effectiveClientAuthMethod();
-			if (!VALID_CLIENT_AUTH_METHODS.contains(method)) {
-				violations.add(prefix + ".auth.client-auth-method must be one of " + VALID_CLIENT_AUTH_METHODS);
-			}
-			else if (!"none".equals(method) && (auth.clientSecret() == null || auth.clientSecret().isBlank())) {
-				violations.add(prefix + ".auth.client-secret must not be blank when client-auth-method is " + method);
-			}
-			if (auth.effectiveRefreshSkewSeconds() < 0) {
-				violations.add(prefix + ".auth.refresh-skew-seconds must be >= 0");
-			}
-			int keepAliveHours = auth.effectiveKeepAliveIntervalHours();
-			if (keepAliveHours < ApiLinkProperties.AuthConfig.MIN_KEEP_ALIVE_INTERVAL_HOURS
-					|| keepAliveHours > ApiLinkProperties.AuthConfig.MAX_KEEP_ALIVE_INTERVAL_HOURS) {
-				violations.add(prefix + ".auth.keep-alive-interval-hours must be between "
-						+ ApiLinkProperties.AuthConfig.MIN_KEEP_ALIVE_INTERVAL_HOURS + " and "
-						+ ApiLinkProperties.AuthConfig.MAX_KEEP_ALIVE_INTERVAL_HOURS);
-			}
-			if (isNonBlank(auth.headerName()) || isNonBlank(auth.value())) {
-				violations.add(prefix + ".auth must not mix static-header fields with oauth2-authorization-code");
-			}
-		}
-		else if (auth.isOAuth2ClientCredentials()) {
-			validateAbsoluteUrl(prefix + ".auth.token-url", auth.tokenUrl(), localProfile, allowedHosts, false,
-					violations);
-			if (auth.clientId() == null || auth.clientId().isBlank()) {
-				violations.add(prefix + ".auth.client-id must not be blank");
-			}
-			String method = auth.effectiveClientAuthMethod();
-			if (!VALID_CLIENT_CREDENTIALS_AUTH_METHODS.contains(method)) {
-				violations.add(prefix + ".auth.client-auth-method must be one of "
-						+ VALID_CLIENT_CREDENTIALS_AUTH_METHODS + " for oauth2-client-credentials");
-			}
-			else if (auth.clientSecret() == null || auth.clientSecret().isBlank()) {
-				violations.add(prefix + ".auth.client-secret must not be blank for oauth2-client-credentials");
-			}
-			if (auth.effectiveRefreshSkewSeconds() < 0) {
-				violations.add(prefix + ".auth.refresh-skew-seconds must be >= 0");
-			}
-			if (isNonBlank(auth.authorizeUrl()) || auth.pkceEnabled() != null || !auth.extraAuthorizeParams().isEmpty()
-					|| isNonBlank(auth.headerName()) || isNonBlank(auth.headerPrefix()) || isNonBlank(auth.value())) {
-				violations.add(prefix
-						+ ".auth must not mix authorization-code or static-header fields with oauth2-client-credentials");
-			}
-		}
-		else if (auth.isStaticHeader()) {
-			if (!OutboundHeaderPolicy.isValidHeaderName(auth.headerName())) {
-				violations.add(prefix + ".auth.header-name must be a valid non-blank HTTP header name");
-			}
-			if (auth.value() == null || auth.value().isBlank() || containsCrLf(auth.value())) {
-				violations.add(prefix + ".auth.value must be non-blank and must not contain CR/LF characters");
-			}
-			if (auth.headerPrefix() != null && containsCrLf(auth.headerPrefix())) {
-				violations.add(prefix + ".auth.header-prefix must not contain CR/LF characters");
-			}
-			if (isNonBlank(auth.authorizeUrl()) || isNonBlank(auth.tokenUrl())) {
-				violations.add(prefix + ".auth must not mix OAuth URLs with static-header");
-			}
-		}
-		else {
-			violations.add(prefix + ".auth.type '" + auth.type()
-					+ "' is unsupported (expected 'oauth2-authorization-code', 'oauth2-client-credentials', or 'static-header')");
-		}
+	private static boolean containsForbiddenHostSyntax(String host) {
+		return host.contains("*") || host.contains("/") || host.contains(" ");
 	}
 
 	private void validateDefaultHeaders(String prefix, Map<String, String> defaultHeaders,
@@ -397,38 +311,8 @@ public class ApiLinkConfigValidator implements InitializingBean {
 
 	private void validateServiceOverrides(String prefix, ApiLinkProperties.ServiceConfig service,
 			ApiLinkProperties.DefaultsProperties defaults, List<String> violations) {
-		if (service.maxResponseReturnBytes() != null) {
-			int returnBytes = service.maxResponseReturnBytes();
-			if (returnBytes < MIN_RESPONSE_RETURN_BYTES || returnBytes > MAX_RESPONSE_RETURN_BYTES) {
-				violations.add(prefix + ".max-response-return-bytes must be within [" + MIN_RESPONSE_RETURN_BYTES + ", "
-						+ MAX_RESPONSE_RETURN_BYTES + "]");
-			}
-			if (defaults.maxResponseReadBytes() > 0 && returnBytes > defaults.maxResponseReadBytes()) {
-				violations
-					.add(prefix + ".max-response-return-bytes must be <= apilink.defaults.max-response-read-bytes");
-			}
-		}
-
-		ApiLinkProperties.ServiceRateLimitOverride rl = service.rateLimit();
-		if (rl != null) {
-			if (rl.perInstanceReadPerMinute() != null && rl.perInstanceReadPerMinute() <= 0) {
-				violations.add(prefix + ".rate-limit.per-instance-read-per-minute must be > 0");
-			}
-			if (rl.perInstanceWritePerMinute() != null && rl.perInstanceWritePerMinute() <= 0) {
-				violations.add(prefix + ".rate-limit.per-instance-write-per-minute must be > 0");
-			}
-			if (rl.perInstanceWritePerHour() != null && rl.perInstanceWritePerHour() <= 0) {
-				violations.add(prefix + ".rate-limit.per-instance-write-per-hour must be > 0");
-			}
-			ApiLinkProperties.RateLimitProperties effective = service.effectiveRateLimit(defaults);
-			if (effective.perInstanceWritePerMinute() > 0 && effective.perInstanceWritePerHour() > 0
-					&& effective.perInstanceWritePerHour() < effective.perInstanceWritePerMinute()) {
-				violations.add(prefix + ".rate-limit effective per-instance-write-per-hour ("
-						+ effective.perInstanceWritePerHour() + ") must be >= effective per-instance-write-per-minute ("
-						+ effective.perInstanceWritePerMinute() + ")");
-			}
-		}
-
+		validateServiceReturnBytes(prefix, service.maxResponseReturnBytes(), defaults, violations);
+		validateServiceRateLimitOverride(prefix, service, defaults, violations);
 		ApiLinkProperties.ServicePiiRedactionOverride pii = service.piiRedaction();
 		if (pii != null) {
 			validateNonBlankList(prefix + ".pii-redaction.extra-field-names", pii.extraFieldNames(), violations);
@@ -437,85 +321,41 @@ public class ApiLinkConfigValidator implements InitializingBean {
 		}
 	}
 
-	private void validateExpose(String prefix, String serviceId, ApiLinkProperties.ExposeConfig expose,
-			List<String> violations) {
-		if (expose == null || expose.operationIds().isEmpty()) {
-			violations.add(prefix + ".expose.operation-ids must contain at least one operation selector");
+	private void validateServiceReturnBytes(String prefix, Integer returnBytes,
+			ApiLinkProperties.DefaultsProperties defaults, List<String> violations) {
+		if (returnBytes == null) {
 			return;
 		}
-		validateNonBlankList(prefix + ".expose.operation-ids", expose.operationIds(), violations);
-
-		Set<String> seenSelectors = new HashSet<>();
-		Set<String> seenAliases = new HashSet<>();
-		for (int i = 0; i < expose.toolNameAliases().size(); i++) {
-			ApiLinkProperties.ToolNameAlias entry = expose.toolNameAliases().get(i);
-			String aliasPrefix = prefix + ".expose.tool-name-aliases[" + i + "]";
-			if (entry == null) {
-				violations.add(aliasPrefix + " must not be null");
-				continue;
-			}
-			String selector = entry.selector();
-			String alias = entry.alias();
-			if (selector == null || selector.isBlank()) {
-				violations.add(aliasPrefix + ".selector must not be blank");
-			}
-			else if (!seenSelectors.add(selector.trim())) {
-				violations.add(aliasPrefix + ".selector '" + selector.trim() + "' is duplicated");
-			}
-			if (alias == null || alias.isBlank()) {
-				violations.add(aliasPrefix + ".alias must not be blank");
-			}
-			else {
-				String trimmedAlias = alias.trim();
-				if (!TOOL_ALIAS_PATTERN.matcher(trimmedAlias).matches() || trimmedAlias.contains("__")) {
-					violations.add(aliasPrefix + ".alias '" + trimmedAlias
-							+ "' must match [a-zA-Z0-9_-]+ and must not contain '__'");
-				}
-				else if (serviceId != null && (serviceId.length() + 2 + trimmedAlias.length()) > MAX_TOOL_NAME_LENGTH) {
-					violations.add(aliasPrefix + ".alias '" + trimmedAlias + "' produces tool name '" + serviceId + "__"
-							+ trimmedAlias + "' exceeding " + MAX_TOOL_NAME_LENGTH + " chars");
-				}
-				if (!seenAliases.add(trimmedAlias)) {
-					violations.add(aliasPrefix + ".alias '" + trimmedAlias + "' is duplicated");
-				}
-			}
+		if (returnBytes < MIN_RESPONSE_RETURN_BYTES || returnBytes > MAX_RESPONSE_RETURN_BYTES) {
+			violations.add(prefix + ".max-response-return-bytes must be within [" + MIN_RESPONSE_RETURN_BYTES + ", "
+					+ MAX_RESPONSE_RETURN_BYTES + "]");
 		}
+		if (defaults.maxResponseReadBytes() > 0 && returnBytes > defaults.maxResponseReadBytes()) {
+			violations.add(prefix + ".max-response-return-bytes must be <= apilink.defaults.max-response-read-bytes");
+		}
+	}
 
-		for (Map.Entry<String, ApiLinkProperties.ResponseProjectionConfig> entry : expose.responseProjections()
-			.entrySet()) {
-			String toolName = entry.getKey();
-			ApiLinkProperties.ResponseProjectionConfig proj = entry.getValue();
-			String projPrefix = prefix + ".expose.response-projections." + toolName;
-			if (toolName == null || toolName.isBlank()) {
-				violations.add(prefix + ".expose.response-projections contains a blank tool name key");
-				continue;
-			}
-			if (proj == null) {
-				violations.add(projPrefix + " must not be null");
-				continue;
-			}
-			boolean hasInclude = !proj.includeFields().isEmpty();
-			boolean hasExclude = !proj.excludeFields().isEmpty();
-			if (hasInclude && hasExclude) {
-				violations.add(projPrefix + " must not specify both include-fields and exclude-fields");
-				continue;
-			}
-			if (!hasInclude && !hasExclude) {
-				violations.add(projPrefix + " must specify either non-empty include-fields or exclude-fields");
-				continue;
-			}
-			String listName = hasInclude ? "include-fields" : "exclude-fields";
-			List<String> paths = hasInclude ? proj.includeFields() : proj.excludeFields();
-			if (paths.size() > ResponseProjector.MAX_PATHS_PER_TOOL) {
-				violations.add(projPrefix + "." + listName + " exceeds maximum of "
-						+ ResponseProjector.MAX_PATHS_PER_TOOL + " paths");
-			}
-			for (int i = 0; i < paths.size(); i++) {
-				String pathError = ResponseProjector.validatePathError(paths.get(i));
-				if (pathError != null) {
-					violations.add(projPrefix + "." + listName + "[" + i + "] " + pathError);
-				}
-			}
+	private void validateServiceRateLimitOverride(String prefix, ApiLinkProperties.ServiceConfig service,
+			ApiLinkProperties.DefaultsProperties defaults, List<String> violations) {
+		ApiLinkProperties.ServiceRateLimitOverride rl = service.rateLimit();
+		if (rl == null) {
+			return;
+		}
+		if (rl.perInstanceReadPerMinute() != null && rl.perInstanceReadPerMinute() <= 0) {
+			violations.add(prefix + ".rate-limit.per-instance-read-per-minute must be > 0");
+		}
+		if (rl.perInstanceWritePerMinute() != null && rl.perInstanceWritePerMinute() <= 0) {
+			violations.add(prefix + ".rate-limit.per-instance-write-per-minute must be > 0");
+		}
+		if (rl.perInstanceWritePerHour() != null && rl.perInstanceWritePerHour() <= 0) {
+			violations.add(prefix + ".rate-limit.per-instance-write-per-hour must be > 0");
+		}
+		ApiLinkProperties.RateLimitProperties effective = service.effectiveRateLimit(defaults);
+		if (effective.perInstanceWritePerMinute() > 0 && effective.perInstanceWritePerHour() > 0
+				&& effective.perInstanceWritePerHour() < effective.perInstanceWritePerMinute()) {
+			violations.add(prefix + ".rate-limit effective per-instance-write-per-hour ("
+					+ effective.perInstanceWritePerHour() + ") must be >= effective per-instance-write-per-minute ("
+					+ effective.perInstanceWritePerMinute() + ")");
 		}
 	}
 
@@ -577,11 +417,7 @@ public class ApiLinkConfigValidator implements InitializingBean {
 		return false;
 	}
 
-	private static boolean containsCrLf(String value) {
-		return value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0;
-	}
-
-	private static void validateNonBlankList(String propertyPrefix, List<String> items, List<String> violations) {
+	static void validateNonBlankList(String propertyPrefix, List<String> items, List<String> violations) {
 		for (int i = 0; i < items.size(); i++) {
 			String item = items.get(i);
 			if (item == null || item.isBlank()) {
@@ -610,10 +446,6 @@ public class ApiLinkConfigValidator implements InitializingBean {
 				violations.add(propertyPrefix + "." + name + " is not a valid RE2J pattern: " + ex.getMessage());
 			}
 		}
-	}
-
-	private static boolean isNonBlank(String value) {
-		return value != null && !value.isBlank();
 	}
 
 }

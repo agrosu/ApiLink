@@ -22,24 +22,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.SmartLifecycle;
-import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
-/**
- * Local-only ({@code local & !prod}) mock OAuth 2.0 IdP and OpenAPI commerce server bound
- * to {@code 127.0.0.1:18089} when configured services point to {@code 127.0.0.1:18089}.
- * Enables local Docker Compose and packaged JAR smoke testing without external upstream
- * dependencies.
- */
 @Component
-@Profile("local & !prod")
+@ConditionalOnLocalOnlyProfile
 public class LocalMockUpstreamServer implements SmartLifecycle {
 
 	public static final String LOCAL_HOST = "127.0.0.1";
 
 	public static final int LOCAL_PORT = 18089;
-
-	private static final String TARGET_AUTHORITY = LOCAL_HOST + ":" + LOCAL_PORT;
 
 	private static final Logger log = LoggerFactory.getLogger(LocalMockUpstreamServer.class);
 
@@ -104,19 +95,23 @@ public class LocalMockUpstreamServer implements SmartLifecycle {
 						httpServer.getAddress().getPort());
 			}
 			catch (IOException | RuntimeException ex) {
-				if (httpServer != null) {
-					httpServer.stop(0);
-				}
-				if (pool != null) {
-					pool.shutdownNow();
-				}
-				this.server = null;
-				this.executor = null;
-				running.set(false);
+				cleanupFailedStart(httpServer, pool);
 				throw new IllegalStateException(
 						"Failed to start LocalMockUpstreamServer on " + LOCAL_HOST + ":" + bindPort, ex);
 			}
 		}
+	}
+
+	private void cleanupFailedStart(HttpServer httpServer, ExecutorService pool) {
+		if (httpServer != null) {
+			httpServer.stop(0);
+		}
+		if (pool != null) {
+			pool.shutdownNow();
+		}
+		this.server = null;
+		this.executor = null;
+		running.set(false);
 	}
 
 	@Override
@@ -180,22 +175,12 @@ public class LocalMockUpstreamServer implements SmartLifecycle {
 		Map<String, String> query = parseQuery(exchange.getRequestURI().getRawQuery());
 		String redirectUri = query.get("redirect_uri");
 		String state = query.get("state");
-		if (redirectUri == null || redirectUri.isBlank() || state == null || state.isBlank()
-				|| redirectUri.indexOf('\r') >= 0 || redirectUri.indexOf('\n') >= 0) {
+		if (isBlankOrHasCrLf(redirectUri) || state == null || state.isBlank()) {
 			sendJson(exchange, 400, "{\"error\":\"invalid_request\"}");
 			return;
 		}
-		URI parsedRedirect;
-		try {
-			parsedRedirect = URI.create(redirectUri.trim());
-		}
-		catch (IllegalArgumentException ex) {
-			sendJson(exchange, 400, "{\"error\":\"invalid_redirect_uri\"}");
-			return;
-		}
-		String scheme = parsedRedirect.getScheme();
-		if ((!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) || parsedRedirect.getHost() == null
-				|| parsedRedirect.getHost().isBlank() || parsedRedirect.getRawFragment() != null) {
+		URI parsedRedirect = parseValidRedirectUri(redirectUri);
+		if (parsedRedirect == null) {
 			sendJson(exchange, 400, "{\"error\":\"invalid_redirect_uri\"}");
 			return;
 		}
@@ -206,6 +191,26 @@ public class LocalMockUpstreamServer implements SmartLifecycle {
 		exchange.getResponseHeaders().set("Location", location);
 		exchange.sendResponseHeaders(302, -1);
 		exchange.close();
+	}
+
+	private static boolean isBlankOrHasCrLf(String value) {
+		return value == null || value.isBlank() || value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0;
+	}
+
+	private static URI parseValidRedirectUri(String redirectUri) {
+		URI parsed;
+		try {
+			parsed = URI.create(redirectUri.trim());
+		}
+		catch (IllegalArgumentException ex) {
+			return null;
+		}
+		String scheme = parsed.getScheme();
+		boolean httpScheme = "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+		if (!httpScheme || parsed.getHost() == null || parsed.getHost().isBlank() || parsed.getRawFragment() != null) {
+			return null;
+		}
+		return parsed;
 	}
 
 	private void handleToken(HttpExchange exchange) throws IOException {
@@ -231,34 +236,41 @@ public class LocalMockUpstreamServer implements SmartLifecycle {
 		exchange.getResponseHeaders().set("X-Request-Id", "local-req-" + tokenSequence.incrementAndGet());
 
 		if ("GET".equalsIgnoreCase(method) && "/orders".equals(path)) {
-			String body = """
-					{"items":[{"id":"ord-1001","status":"PAID","totalCents":12900,"currency":"USD","email":"alice@example.com","phone":"+1-555-867-5309","notes":"Contact alice@example.com for delivery"},{"id":"ord-1002","status":"OPEN","totalCents":4500,"currency":"USD","email":"bob@example.com","phone":"(555) 234-5678","notes":"Standard shipping"}],"totalCount":2}
-					"""
-				.trim();
-			sendJson(exchange, 200, body);
-			return;
+			sendOrdersList(exchange);
 		}
-
-		if ("POST".equalsIgnoreCase(method) && path.startsWith("/orders/") && path.endsWith("/notes")) {
-			String orderId = path.substring("/orders/".length(), path.length() - "/notes".length());
-			exchange.getRequestBody().readAllBytes();
-			int noteId = noteSequence.incrementAndGet();
-			String body = "{\"noteId\":\"note-" + noteId + "\",\"orderId\":\"" + escapeJson(orderId)
-					+ "\",\"note\":\"Note recorded\",\"internal\":true}";
-			sendJson(exchange, 201, body);
-			return;
+		else if ("POST".equalsIgnoreCase(method) && path.startsWith("/orders/") && path.endsWith("/notes")) {
+			sendCreatedOrderNote(exchange, path);
 		}
-
-		if ("GET".equalsIgnoreCase(method) && path.startsWith("/orders/")) {
-			String orderId = path.substring("/orders/".length());
-			String body = "{\"id\":\"" + escapeJson(orderId)
-					+ "\",\"status\":\"PAID\",\"totalCents\":12900,\"currency\":\"USD\","
-					+ "\"email\":\"alice@example.com\",\"phone\":\"+1-555-867-5309\",\"notes\":\"VIP order\"}";
-			sendJson(exchange, 200, body);
-			return;
+		else if ("GET".equalsIgnoreCase(method) && path.startsWith("/orders/")) {
+			sendSingleOrder(exchange, path.substring("/orders/".length()));
 		}
+		else {
+			sendJson(exchange, 404, "{\"code\":\"NOT_FOUND\",\"message\":\"Endpoint not found\"}");
+		}
+	}
 
-		sendJson(exchange, 404, "{\"code\":\"NOT_FOUND\",\"message\":\"Endpoint not found\"}");
+	private static void sendOrdersList(HttpExchange exchange) throws IOException {
+		String body = """
+				{"items":[{"id":"ord-1001","status":"PAID","totalCents":12900,"currency":"USD","email":"alice@example.com","phone":"+1-555-867-5309","notes":"Contact alice@example.com for delivery"},{"id":"ord-1002","status":"OPEN","totalCents":4500,"currency":"USD","email":"bob@example.com","phone":"(555) 234-5678","notes":"Standard shipping"}],"totalCount":2}
+				"""
+			.trim();
+		sendJson(exchange, 200, body);
+	}
+
+	private void sendCreatedOrderNote(HttpExchange exchange, String path) throws IOException {
+		String orderId = path.substring("/orders/".length(), path.length() - "/notes".length());
+		exchange.getRequestBody().readAllBytes();
+		int noteId = noteSequence.incrementAndGet();
+		String body = "{\"noteId\":\"note-" + noteId + "\",\"orderId\":\"" + escapeJson(orderId)
+				+ "\",\"note\":\"Note recorded\",\"internal\":true}";
+		sendJson(exchange, 201, body);
+	}
+
+	private static void sendSingleOrder(HttpExchange exchange, String orderId) throws IOException {
+		String body = "{\"id\":\"" + escapeJson(orderId)
+				+ "\",\"status\":\"PAID\",\"totalCents\":12900,\"currency\":\"USD\","
+				+ "\"email\":\"alice@example.com\",\"phone\":\"+1-555-867-5309\",\"notes\":\"VIP order\"}";
+		sendJson(exchange, 200, body);
 	}
 
 	private static void sendJson(HttpExchange exchange, int status, String json) throws IOException {

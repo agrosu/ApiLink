@@ -14,10 +14,6 @@ import org.springframework.web.util.UriUtils;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
-/**
- * Keeps runtime constraints and embeds only schema definitions reachable from the
- * operation.
- */
 final class OpenApiValidationSchema {
 
 	private static final Set<String> UNSUPPORTED_KEYWORDS = Set.of("$id", "$schema", "$anchor", "$dynamicAnchor",
@@ -57,7 +53,6 @@ final class OpenApiValidationSchema {
 		return Collections.unmodifiableMap(result);
 	}
 
-	// Child-instance keywords clear the definition until a new reference is entered.
 	private Object compile(JsonNode schema, int depth, String sameInstanceDefinition) {
 		if (++nodes > 100_000 || depth > 64) {
 			throw new IllegalStateException("OpenAPI runtime schema exceeds its node or depth limit");

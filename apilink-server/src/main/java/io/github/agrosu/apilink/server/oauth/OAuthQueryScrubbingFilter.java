@@ -16,12 +16,6 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
 import org.springframework.web.filter.OncePerRequestFilter;
 
-/**
- * Strips query strings from {@code /oauth/**} request metadata and MDC keys so
- * authorization codes, {@code state}, and error descriptions never leak into logs.
- * Parameter lookup via {@link HttpServletRequest#getParameter(String)} continues to
- * function for Spring MVC controller binding.
- */
 public final class OAuthQueryScrubbingFilter extends OncePerRequestFilter {
 
 	public static final int FILTER_ORDER = Ordered.HIGHEST_PRECEDENCE + 5;
