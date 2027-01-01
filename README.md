@@ -201,7 +201,7 @@ An MCP request is authenticated and checked before the OpenAPI connector calls t
 
 # Build executable JAR and run bootless config/OpenAPI validation (no DB or free ports required)
 ./mvnw -DskipTests clean package
-java -jar apilink-server/target/apilink-server-0.6.0.jar --spring.profiles.active=local --apilink.validate-only=true
+java -jar apilink-server/target/apilink-server-0.7.0.jar --spring.profiles.active=local --apilink.validate-only=true
 ```
 
 ## Secret Scanning
@@ -244,7 +244,7 @@ Downstream Spring Boot 4.2 + Java 25 applications can import the lightweight, DB
 
 GitHub Packages requires authentication even for public packages (`GITHUB_TOKEN` in Actions, a `read:packages` PAT in `~/.m2/settings.xml` locally, or a Docker BuildKit secret `--mount=type=secret,id=maven_settings,target=/root/.m2/settings.xml` in container builds). Declare `org.springframework.ai:spring-ai-starter-mcp-server-webmvc` explicitly if you also extend `McpToolRegistrationConfig`.
 
-For full consumer wiring (`ApiLinkCoreConfiguration`, `TokenVault`, optional `MeterRegistry`) and local development (`./mvnw -B -pl apilink-core install -DskipTests` → `0.6.0`), see [`apilink-core/README.md`](./apilink-core/README.md).
+For full consumer wiring (`ApiLinkCoreConfiguration`, `TokenVault`, optional `MeterRegistry`) and local development (`./mvnw -B -pl apilink-core install -DskipTests` → `0.7.0`), see [`apilink-core/README.md`](./apilink-core/README.md).
 
 ## Releasing
 

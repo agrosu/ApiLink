@@ -87,7 +87,7 @@ For fast local iteration against a downstream project without tagging or pushing
 ./mvnw -B -pl apilink-core install -DskipTests
 ```
 
-Then point the downstream project to `io.github.agrosu:apilink-core:0.6.0`. For production builds, publish an immutable release (`vX.Y.Z`) and pin consumers to that exact version.
+Then point the downstream project to `io.github.agrosu:apilink-core:0.7.0`. For production builds, publish an immutable release (`vX.Y.Z`) and pin consumers to that exact version.
 
 ## Package Interface
 
